@@ -1,3 +1,6 @@
+
+The `fpspad.java` file has been modified and the build rebuilt. Gyroscope controls have been added, along with the option to set any button to be either static or floating. Sensitivity can be configured independently for each type or category of vehicle. All of these settings can be adjusted during gameplay via the "Edit HUD" and "Layout HUD" options; an additional editor—integrated by Claude—is also available and can be accessed directly from the "Edit HUD" menu under "Gyroscope."
+
 # OpenBF2 for Android
 
 An Android port of [OpenBF2](https://github.com/kr4uzi/OpenBF2) (the open-source Battlefield 2 engine),
