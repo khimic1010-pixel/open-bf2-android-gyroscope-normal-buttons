@@ -1,11 +1,17 @@
 package io.github.sami16kazah.openbf2;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.Build;
 import android.os.SystemClock;
 import android.util.SparseArray;
@@ -13,14 +19,30 @@ import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.Surface;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Touch controls over the game picture. They follow what the player is doing, from the state GameActivity
@@ -60,9 +82,10 @@ public class FpsPad extends View {
     /** The mode a control belongs to. */
     private static final int G_MENU = 0, G_HUD = 1, G_PLAY = 2;
     /** What a finger is: nothing, a control, the left stick, a zone touch, the HUD pointer, a MORE cell. */
-    private static final int T_IGNORE = 0, T_BUTTON = 1, T_STICK = 2, T_ZONE = 3, T_POINT = 4, T_CELL = 5;
+    private static final int T_IGNORE = 0, T_BUTTON = 1, T_STICK = 2, T_ZONE = 3, T_POINT = 4, T_CELL = 5,
+            T_RLOOK = 6, T_DPAD = 7;
     /** What a finger's movement does. */
-    private static final int D_NONE = 0, D_LOOK = 1, D_AIM = 2, D_FLIGHT = 3, D_ROSE = 4, D_CAM = 5;
+    private static final int D_NONE = 0, D_LOOK = 1, D_AIM = 2, D_FLIGHT = 3, D_ROSE = 4, D_CAM = 5, D_RLOOK = 6;
     /** The left stick's key maps. */
     private static final int SM_NONE = 0, SM_MOVE = 1, SM_FREE = 2, SM_GLIDE = 3, SM_CLIMB = 4, SM_DRIVE = 5,
             SM_JET = 6, SM_HELI = 7;
@@ -89,7 +112,7 @@ public class FpsPad extends View {
      *  finger, so a pedal pressed again during its key's minimum hold goes on with the same press. */
     private static final long OWN_STICK = 1L << 32, OWN_LOCK = 1L << 33, OWN_CROUCH = 1L << 34,
             OWN_SCORE = 1L << 35, OWN_ROSE = 1L << 36, OWN_HUD = 1L << 37, OWN_ALT = 1L << 38, OWN_PAD = 1L << 39,
-            OWN_PEDAL = 1L << 40;
+            OWN_PEDAL = 1L << 40, OWN_DPAD = 1L << 62;
 
     // Geometry: x is a fraction of the width, y and radii fractions of the height.
     private static final float ZONE_X = 0.45f, BAR_Y = 0.20f, TAP_MOVE = 0.025f;
@@ -113,10 +136,119 @@ public class FpsPad extends View {
     private static final int CL_MENU = 1, CL_MAP = 2, CL_MAP_ZOOM = 3, CL_3D = 4, CL_SCORE = 5, CL_ALL = 6, CL_TEAM = 7,
             CL_SQUAD = 8, CL_KEYS = 9, CL_ENTER = 10, CL_CMDR = 11, CL_NEW_SQUAD = 12, CL_SQ_ROSE = 13, CL_YES = 14,
             CL_NO = 15, CL_NEXT = 16, CL_HORN = 17, CL_DROP = 18, CL_RELOAD = 19, CL_CONSOLE = 20, CL_RAMP_UP = 21,
-            CL_RAMP_DOWN = 22, CL_EDIT = 23, CL_SLOT = 30, CL_SEAT = 40;
+            CL_RAMP_DOWN = 22, CL_EDIT = 23, CL_GYRO = 24, CL_SWIPE = 25, CL_SLOT = 30, CL_SEAT = 40;
     private static final String[] CELL_LABELS = {"", "MENU", "MAP", "MAP ZM", "3D MAP", "SCORE", "ALL", "TEAM", "SQUAD",
             "KEYS", "ENTER", "CMDR", "NEW SQD", "SQ ROSE", "YES", "NO", "NEXT", "HORN", "DROP", "RELOAD", "CONSOLE",
-            "RAMP UP", "RAMP DN", "EDIT HUD"};
+            "RAMP UP", "RAMP DN", "EDIT HUD", "GYRO", "SWIPE"};
+
+    // ------------------------------------------------------------------------------------------------
+    // Per-button settings (EDIT HUD+), gyroscope
+    // ------------------------------------------------------------------------------------------------
+    private static final String PREFS = "openbf2_fpspad";
+    private static final String PREF_HUD = "hud.cfg";
+    private static final int SHAPE_CIRCLE = 0, SHAPE_RECT = 1;
+    /** Slide on a pressed control: SW_AUTO is the control's own default, SW_STATIC ignores the slide (the finger
+     *  never turns the camera), SW_SWIPE turns the camera while the finger slides over the pressed control. */
+    private static final int SW_AUTO = 0, SW_STATIC = 1, SW_SWIPE = 2;
+    private static final int TRIG_HOLD = 0, TRIG_TOGGLE = 1;
+    private static final float RECT_W = 1.5f, RECT_H = 0.8f;
+    /** Latch owners of toggled controls (Key.owners bits 41-60; 61 when they run out). */
+    private static final int LATCH_FIRST = 41, LATCH_LAST = 60;
+    private static final long OWN_LATCH_SHARED = 1L << 61;
+    /** Keys a control can be bound to (primary and second key). LMB / RMB are the mouse buttons. */
+    private static final String[] BIND_NAMES = {"LMB", "RMB", "W", "A", "S", "D", "SPACE", "CTRL", "SHIFT", "ALT",
+            "E", "F", "G", "Q", "R", "T", "X", "Z", "C", "V", "B", "M", "N", "J", "K", "L", "TAB", "ESC", "ENTER",
+            "CAPS", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
+    private static final int[] BIND_CODES = {LMB, RMB, KW, KA, KS, KD, SPACE, CTRL, SHIFT, ALT,
+            KE, KF, KG, KQ, KR, KT, KX, KZ, KC, KV, KB, KM, KN, KJ, KK, KL, TAB, ESC, ENTER,
+            CAPS, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_4,
+            KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_9};
+
+    /** Gyroscope: gyroMode 0 always, 1 only while aiming (AIM), 2 only while firing (FIRE). */
+    static final int GYRO_ALWAYS = 0, GYRO_AIM = 1, GYRO_FIRE = 2;
+    /** Left stick: the engage threshold (in stick radii) the dead zone slider is mapped onto, so 22 % changes nothing. */
+    private static final float STICK_DZ0 = 0.22f;
+    /** The situations of the touch design (the same list EDIT HUD works with) and the names the SWIPE panel shows. */
+    private static final int[] SWIPE_SITS = {FOOT, SKYDIVE, CANOPY, LADDER, DEAD, TANK, CAR, GUNNER, PASSENGER, JET,
+            HELI, BOAT};
+    private static final String[] SWIPE_NAMES = {"ON FOOT", "SKYDIVE", "PARACHUTE", "LADDER", "DEAD / SPECTATOR",
+            "TANK", "CAR", "GUNNER / STATIONARY", "PASSENGER", "JET", "HELICOPTER", "BOAT"};
+    private static final int SWIPE_SLOTS = 32;
+    /** The elements EDIT HUD+ edits besides the controls: the left stick, the 8-way D-pad and the right look stick. */
+    private static final int E_LSTICK = 0, E_DPAD = 1, E_RLS = 2;
+    private static final float DPAD_R = 0.15f, RLS_R = 0.13f;
+    /** Right look stick: degrees per second at full deflection and 1.0x (counts follow GYRO_COUNTS_PER_DEG). */
+    private static final float RLS_DEG_PER_S = 60f;
+    /** UserCopy.src of a standalone Left Shift button (a copy has the id of the control it follows). */
+    private static final String SHIFT_SRC = "@shift";
+    private static final String[] GYRO_MODE_NAMES = {"ALWAYS", "AIM", "FIRE"};
+    /** Mouse counts per degree of phone rotation at sensitivity 1.0 (tune here if the whole range feels off). */
+    private static final float GYRO_COUNTS_PER_DEG = 10f;
+    private static final float GYRO_RAD_TO_DEG = 57.29578f;
+    /** Angular speed below this (rad/s) is sensor noise and drift. */
+    private static final float GYRO_DEAD = 0.012f;
+
+    /** The player's settings of one control, saved in SharedPreferences. */
+    private static final class BtnCfg {
+        float scale = 1f;         // size factor on top of the layout's size (0.5 - 2)
+        int alpha = 100;          // percent of the launcher's opacity (10 - 100)
+        int shape = SHAPE_CIRCLE;
+        int swipeMode = SW_AUTO;
+        int trigger = TRIG_HOLD;
+        int key1;                 // 0: the control's own action, else a BIND_CODES key
+        int key2;                 // 0: none, else a second key that goes down with the first (combo)
+        boolean hidden;           // "deleted" base control (a user copy is really removed)
+
+        boolean plain() {
+            return scale == 1f && alpha == 100 && shape == SHAPE_CIRCLE && swipeMode == SW_AUTO
+                    && trigger == TRIG_HOLD && key1 == 0 && key2 == 0 && !hidden;
+        }
+
+        BtnCfg copy() {
+            BtnCfg c = new BtnCfg();
+            c.scale = scale;
+            c.alpha = alpha;
+            c.shape = shape;
+            c.swipeMode = swipeMode;
+            c.trigger = trigger;
+            c.key1 = key1;
+            c.key2 = key2;
+            return c;
+        }
+
+        JSONObject json() throws JSONException {
+            JSONObject o = new JSONObject();
+            o.put("s", (double) scale);
+            o.put("a", alpha);
+            o.put("sh", shape);
+            o.put("sw", swipeMode);
+            o.put("tr", trigger);
+            o.put("k1", key1);
+            o.put("k2", key2);
+            o.put("h", hidden);
+            return o;
+        }
+
+        static BtnCfg from(JSONObject o) {
+            BtnCfg c = new BtnCfg();
+            c.scale = Math.max(0.5f, Math.min(2f, (float) o.optDouble("s", 1.0)));
+            c.alpha = Math.max(10, Math.min(100, o.optInt("a", 100)));
+            c.shape = o.optInt("sh", 0) == SHAPE_RECT ? SHAPE_RECT : SHAPE_CIRCLE;
+            int sw = o.optInt("sw", 0);
+            c.swipeMode = sw == SW_STATIC || sw == SW_SWIPE ? sw : SW_AUTO;
+            c.trigger = o.optInt("tr", 0) == TRIG_TOGGLE ? TRIG_TOGGLE : TRIG_HOLD;
+            c.key1 = o.optInt("k1", 0);
+            c.key2 = o.optInt("k2", 0);
+            c.hidden = o.optBoolean("h", false);
+            return c;
+        }
+    }
+
+    /** A control the player duplicated: it follows its source control's action and has its own place and settings. */
+    private static final class UserCopy {
+        String uid, src;
+        float x, y;               // centre, fractions of the width and the height
+    }
 
     // One-time tips (Control hints), remembered in TouchSettings.tips.
     private static final int TIP_SPOT = 1, TIP_CROUCH = 2, TIP_MAP = 4, TIP_LOCK = 8;
@@ -158,6 +290,10 @@ public class FpsPad extends View {
         float fr;                 // radius, fraction of the height, before the size setting
         int fingers;              // while a finger is on it, it is neither removed nor relabelled
         long seen;                // the last time its condition held
+        BtnCfg cfg;               // the player's settings (null: all defaults)
+        String uid;               // a duplicate's name (its id is null)
+        long latchOwner;          // TOGGLE: the owner bit that holds its keys while it is latched (0: not latched)
+        int[] latchKeys;
         Btn(String id, int group, float fx, float fy, boolean linger) {
             this.id = id;
             this.group = group;
@@ -188,6 +324,9 @@ public class FpsPad extends View {
         float bufX, bufY;         // rose steering that waits for the rose to open
         boolean heldBack;         // it went down while the rose hid the controls: it acts when the rose goes
         boolean slideAims;        // its slide aims: set at the touch-down, kept by rezone
+        boolean dpad;             // it also drives the D-pad (alone as T_DPAD, or on the left stick's touch)
+        float dax, day;           // the D-pad's centre for this touch
+        int dsec = -1;            // the D-pad sector it holds (-1: the dead zone)
     }
 
     private final TouchSettings settings;
@@ -330,8 +469,77 @@ public class FpsPad extends View {
     private LayoutEditor editor;                   // EDIT HUD while it is open
     private boolean backToEditor;                  // the Back press that is down went to the editor
 
+    // per-button settings and EDIT HUD+ (the properties editor over the live controls)
+    private final SharedPreferences prefs;
+    private final HashMap<String, BtnCfg> cfgs = new HashMap<>();   // by control id, or a duplicate's uid
+    private final List<UserCopy> userCopies = new ArrayList<>();
+    private int nextUid = 1;
+    private long latchUsed;                        // owner bits in use by latched controls
+    private boolean propsMode, backToProps;
+    private Btn propsSel;
+    private PopupWindow propsPopup, gyroPopup, swipePopup;
+    private int propsElem = -1, propsElemDown = -1;     // the element (E_*) selected / pressed in EDIT HUD+
+    private boolean propsElemCycle;                    // a tap on layered elements goes to the next layer
+
+    // the left stick (Fixed / Floating, dead zone, sprint threshold, look), saved in SharedPreferences
+    boolean stickFixed;                                // false: floating, the base appears where the thumb lands
+    float stickRadius = 1f, stickKnob = 1f;            // factors on the ring and on the cap
+    int stickAlphaPct = 100;                           // percent of the launcher's opacity
+    int stickDeadPct = 22;                             // dead zone, percent of the radius
+    int stickSprintPct = 95;                           // deflection that holds Shift (foot) / afterburner (jet)
+    boolean stickCircleOnly;                           // true: only a touch inside the ring takes the stick
+    float stickHomeX = 0.17f, stickHomeY = 0.70f;      // the ring's own place (fixed) / where it is shown (floating)
+
+    boolean stickAutoSprint, stickAutoLock;            // off: the stick never holds Shift or latches W (RUN / CRUISE / THR)
+
+    // the 8-way D-pad: an analog-style pad that holds W/A/S/D (two at the diagonals), alone or on the left stick
+    boolean dpadOn, dpadShared = true, dpadFloat;
+    float dpadHomeX = 0.17f, dpadHomeY = 0.70f, dpadRadius = 1f;
+    int dpadAlphaPct = 100, dpadDeadPct = 25, dpadDiagDeg = 45;
+    private Track dpadTrack;
+    private int dpadMask;
+
+    // the right look stick: while it is pushed the view turns on, faster the farther it is pushed
+    boolean rlsOn;
+    float rlsHomeX = 0.83f, rlsHomeY = 0.62f, rlsRadius = 1f, rlsSensX = 4f, rlsSensY = 4f;
+    int rlsAlphaPct = 100, rlsDeadPct = 8;
+    private Track rlsTrack;
+    private Btn[] userKeys = NO_BTNS;                  // the player's Left Shift buttons
+
+    // touch look / aim sensitivity per situation (1.0 = the launcher's setting), applied at once
+    private final float[] swipeSensX = new float[SWIPE_SLOTS], swipeSensY = new float[SWIPE_SLOTS];
+    private boolean swipeAuto = true;                  // the panel follows the situation the player is in
+    private int swipeCat;                              // the situation the panel edits when it is not automatic
+    private int propsPointer = -1, propsBarHit = -1;
+    private Btn propsDown;
+    private boolean propsDragging;
+    private float propsPx, propsPy;
+
+    // gyroscope (Sensor.TYPE_GYROSCOPE): the settings are saved in SharedPreferences
+    boolean gyroEnabled;
+    float gyroSensitivityX = 1f, gyroSensitivityY = 1f;
+    boolean gyroInvertY;
+    int gyroMode = GYRO_ALWAYS;
+    private final SensorManager sensorManager;
+    private final Sensor gyroSensor;
+    private boolean gyroRegistered, viewAttached, windowFocused = true, windowShown = true, sensorsPaused;
+    private long gyroLastTs, rotationAt;
+    private int displayRotation = Surface.ROTATION_90;
+    private float gyroRestX, gyroRestY;
+    private final SensorEventListener gyroListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent ev) { gyroEvent(ev); }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+    };
+
     public FpsPad(Context c) {
         super(c);
+        prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sensorManager = (SensorManager) c.getSystemService(Context.SENSOR_SERVICE);
+        gyroSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) : null;
+        loadHudConfig();
         settings = TouchSettings.load(c);
         density = c.getResources().getDisplayMetrics().density;
         scale = settings.size / 100f;
@@ -353,6 +561,8 @@ public class FpsPad extends View {
     protected void onSizeChanged(int nw, int nh, int ow, int oh) {
         w = nw;
         h = nh;
+        displayRotation = currentRotation();             // the gyroscope's axes follow the screen
+        dismissPopups();
         for (Btn b : all) placeOne(b);
         ring.setStrokeWidth(Math.max(2f, 0.004f * h));
         updateExclusion(true);
@@ -603,6 +813,8 @@ public class FpsPad extends View {
                     + (bit(pw, 11) ? 1 : 0) + ", hud mode " + hudMode);
         sit = s;
         pendingSit = 0;
+        if (swipePopup != null && swipeAuto) post(this::showSwipePanel);   // the panel follows the vehicle
+        clearLatches();
         unlock();
         setCrouchLatch(false);
         scoreUp();
@@ -709,19 +921,43 @@ public class FpsPad extends View {
                 added.add(e);
             }
         }
+        List<Btn> keyBtns = new ArrayList<>();
+        for (UserCopy u : userCopies) {                    // the player's own duplicates (EDIT HUD+)
+            if (SHIFT_SRC.equals(u.src)) {                 // a standalone Left Shift button
+                Btn k = new Btn(null, G_PLAY, u.x, u.y, false);
+                k.uid = u.uid;
+                k.on = true;
+                keyBtns.add(k);
+                continue;
+            }
+            Btn s = byId.get(u.src);
+            if (s == null) continue;
+            Btn c = new Btn(null, s.group, u.x, u.y, s.linger);
+            c.src = s;
+            c.uid = u.uid;
+            c.on = true;
+            s.copies = Arrays.copyOf(s.copies, s.copies.length + 1);
+            s.copies[s.copies.length - 1] = c;
+            copies.add(c);
+        }
         extras = added.toArray(NO_BTNS);
-        if (copies.isEmpty() && extras.length == 0) {
+        userKeys = keyBtns.toArray(NO_BTNS);
+        if (copies.isEmpty() && extras.length == 0 && keyBtns.isEmpty()) {
             all = base;
             playButtons = playBase;
+            bindCfgs();
             return;
         }
         List<Btn> a = new ArrayList<>(Arrays.asList(base));
         a.addAll(copies);
         a.addAll(added);
+        a.addAll(keyBtns);
         all = a.toArray(NO_BTNS);
         List<Btn> p = new ArrayList<>(Arrays.asList(playBase));
         p.addAll(added);
+        p.addAll(keyBtns);
         playButtons = p.toArray(NO_BTNS);
+        bindCfgs();
     }
 
     /** Smart wishes, retries and checks end. */
@@ -757,12 +993,11 @@ public class FpsPad extends View {
             t.stale = true;
         } else if (t.kind == T_ZONE) {
             boolean left = t.x0 < ZONE_X * w && t.y0 > BAR_Y * h && sit != SKYDIVE;
-            if (left && stickMode() != SM_NONE && stick == null) {
+            if (left && stickMode() != SM_NONE && stick == null && stickZoneOk(t.x0, t.y0)) {
                 t.kind = T_STICK;
                 t.drag = D_NONE;                 // a gunner's second aim area must not keep aiming
                 stick = t;
-                t.ax = t.x;
-                t.ay = t.y;
+                stickAnchor(t);
                 sector = -1;
             } else {
                 t.drag = !left ? rightDrag() : (sit == GUNNER || sit == PASSENGER) ? rightDrag() : D_NONE;
@@ -952,9 +1187,17 @@ public class FpsPad extends View {
     private void releaseAll(boolean hard) {
         tracks.clear();
         stick = null;
+        dpadTrack = null;
+        rlsTrack = null;
+        dpadMask = 0;
         fanTrack = null;
         chipsTrack = null;
-        for (Btn b : all) b.fingers = 0;
+        for (Btn b : all) {
+            b.fingers = 0;
+            b.latchOwner = 0;
+            b.latchKeys = null;
+        }
+        latchUsed = 0;
         hudBtn = 0;
         hudPressed = false;
         hudTrack = null;
@@ -1301,7 +1544,7 @@ public class FpsPad extends View {
         // the levels' hiding, not act or off: tips() runs before layout(), which sets those, so they would be a
         // poll late (and off would still be the last context's on the first poll of a new one)
         if (sit == FOOT && !bLow.tierHide && tip(TIP_CROUCH, "CROUCH: hold it or swipe it down to go prone")) return;
-        if (lockKind() != LOCK_NONE && settings.forwardLock
+        if (lockKind() != LOCK_NONE && stickAutoLock && settings.forwardLock
                 && tip(TIP_LOCK, "Lift the stick in its top ring to lock RUN / CRUISE / THR; tap the tag to unlock")) return;
     }
 
@@ -1329,6 +1572,13 @@ public class FpsPad extends View {
 
     private void put(Btn b, int act, int key, String label, float fr) {
         if (b.fingers > 0) return;
+        BtnCfg cf = b.cfg;
+        if (cf != null && cf.key1 != 0 && act != A_NONE) {
+            // the player bound the control to a key: a plain tap control stays a tap, every other one holds it
+            act = (act == A_TAP || act == A_ON_LIFT) && cf.trigger == TRIG_HOLD ? A_TAP : A_HOLD;
+            key = cf.key1;
+            label = bindName(cf.key1);
+        }
         b.act = act;
         b.key = key;
         b.label = label;
@@ -1360,12 +1610,15 @@ public class FpsPad extends View {
      *  0.025 h and 0.25 h). */
     private float radius(Btn b) {
         float r = b.fr * h * scale;
-        return b.size == 1f ? r : Math.max(0.025f * h, Math.min(0.25f * h, r * b.size));
+        float z = b.cfg != null ? b.size * b.cfg.scale : b.size;
+        return z == 1f ? r : Math.max(0.025f * h, Math.min(0.25f * h, r * z));
     }
 
     private void layout() {
         logicalLayout();
         place();
+        // a latched control that is gone from the screen lets its keys go
+        for (Btn b : all) if (b.latchOwner != 0 && (b.act == A_NONE || b.off)) unlatch(b);
     }
 
     /** The levels' places, sizes and hiding over what the situation shows; never under a finger. The open MORE
@@ -1381,7 +1634,7 @@ public class FpsPad extends View {
     }
 
     private void placeOne(Btn b) {
-        b.off = b.tierHide;
+        b.off = b.tierHide || (b.cfg != null && b.cfg.hidden);
         b.r = radius(b);
         b.x = b.px * w;                                    // fx * w when nothing is set: the default float
         b.y = b.py * h;
@@ -1434,6 +1687,7 @@ public class FpsPad extends View {
             else gone(hTalk);
         } else {
             playLayout();
+            for (Btn k : userKeys) put(k, A_HOLD, SHIFT, "SHIFT", 0.058f);    // Hold or Toggle comes from its settings
         }
     }
 
@@ -1620,6 +1874,7 @@ public class FpsPad extends View {
     public boolean onTouchEvent(MotionEvent e) {
         if (w <= 0 || h <= 0) return false;
         if (editor != null) return editor.touch(e);      // every touch, even a mouse's or with the controls hidden
+        if (propsMode) return propsTouch(e);             // EDIT HUD+: a tap selects a control, no key is sent
         // a mouse is the game's own mouse (SDL), and it hides the controls in the automatic setting
         if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE || e.isFromSource(InputDevice.SOURCE_MOUSE)) {
             peripheralUsed();
@@ -1637,25 +1892,42 @@ public class FpsPad extends View {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
                 // a new gesture while fingers of an older one are still known: their lift never arrived
-                if (action == MotionEvent.ACTION_DOWN && tracks.size() > 0) forgetFingers();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    if (tracks.size() > 0) forgetFingers();
+                    // deliver the touch samples as they come, not batched to the frame: the shortest path to the game
+                    if (Build.VERSION.SDK_INT >= 21) requestUnbufferedDispatch(e);
+                } else {
+                    syncPointers(e);                     // a finger whose lift never came must not keep a control
+                }
                 int i = e.getActionIndex();
                 down(e.getPointerId(i), e.getX(i), e.getY(i));
                 break;
             }
             case MotionEvent.ACTION_MOVE:
+                syncPointers(e);
                 for (int i = 0; i < e.getPointerCount(); i++) move(e.getPointerId(i), e.getX(i), e.getY(i));
                 break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
+                // each lift is its own: only the finger at getActionIndex() ends, every other finger keeps what it holds
                 int i = e.getActionIndex();
                 int id = e.getPointerId(i);
-                move(id, e.getX(i), e.getY(i));
                 Track t = tracks.get(id);
-                if (t != null) up(t);
+                if ((e.getFlags() & FLAG_POINTER_CANCELED) != 0) {
+                    if (t != null) forget(t);            // a palm the system cancelled: nothing acts
+                } else {
+                    move(id, e.getX(i), e.getY(i));
+                    t = tracks.get(id);
+                    if (t != null) up(t);
+                }
+                // the last finger is up: whatever is still known has lost its lift
+                if (action == MotionEvent.ACTION_UP && tracks.size() > 0) forgetFingers();
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
-                releaseAll(false);
+                // the system took the whole gesture: every finger lets go, a TOGGLE latch stays as it is
+                forgetFingers();
+                cancelSmart();
                 break;
             default:
                 break;
@@ -1664,6 +1936,18 @@ public class FpsPad extends View {
         service();
         invalidate();
         return true;
+    }
+
+    /** MotionEvent.FLAG_CANCELED (API 33) on an ACTION_POINTER_UP / ACTION_UP: that finger was cancelled, not lifted. */
+    private static final int FLAG_POINTER_CANCELED = 0x20;
+
+    /** Fingers the pad still knows but the event no longer lists lost their lift: they let go without acting. */
+    private void syncPointers(MotionEvent e) {
+        for (int i = tracks.size() - 1; i >= 0; i--) {
+            if (i >= tracks.size()) continue;
+            Track t = tracks.valueAt(i);
+            if (e.findPointerIndex(t.id) < 0) forget(t);
+        }
     }
 
     /** Menus: ESC and KEYS; any other touch is not consumed, so SDL turns it into a left click. */
@@ -1689,8 +1973,7 @@ public class FpsPad extends View {
         float bestScore = 1.3f;
         for (Btn b : all) {
             if (b.act == A_NONE || b.off || b.r <= 0) continue;
-            float dx = x - b.x, dy = y - b.y;
-            float score = (float) Math.sqrt(dx * dx + dy * dy) / b.r;
+            float score = btnScore(b, x, y);
             if (score <= bestScore) {
                 best = b;
                 bestScore = score;
@@ -1767,12 +2050,17 @@ public class FpsPad extends View {
         switch (t.kind) {
             case T_STICK:
                 stickMove(t);
+                if (t.dpad) dpadUpdate(t);
+                break;
+            case T_DPAD:
+                dpadUpdate(t);
                 break;
             case T_POINT:
                 hudPointMove(t);
                 break;
             case T_BUTTON:
-                if (!t.stale && !t.passed && (t.act == A_ENTER || t.act == A_ON_LIFT) && t.travel >= TAP_MOVE * h) {
+                if (!t.stale && !t.passed && (t.act == A_ENTER || t.act == A_ON_LIFT) && t.travel >= TAP_MOVE * h
+                        && !isStatic(t.btn)) {
                     passThrough(t);
                     break;
                 }
@@ -1809,6 +2097,8 @@ public class FpsPad extends View {
             default:
                 break;
         }
+        dpadEnd(t);                                      // every D-pad key goes up with its finger
+        if (t == rlsTrack) rlsTrack = null;
         if (t.act == A_ROSE && !t.stale) roseLift(t);
         if (t.drag == D_AIM || t.drag == D_FLIGHT) {
             // a FIRE / RMB press within 250 ms carries this deflection on, so the turret keeps turning
@@ -1833,11 +2123,14 @@ public class FpsPad extends View {
     private void forget(Track t) {
         tracks.remove(t.id);
         if (t.btn != null && t.btn.fingers > 0) t.btn.fingers--;
+        if (t.kind == T_BUTTON && t.act == A_AIM && !t.stale && settings.aimMode == TouchSettings.AIM_HOLD) aimUp(t);
         if (t.kind == T_POINT && t == hudTrack) hudTrack = null;     // a cancelled touch clicks nothing
         if (t == stick) {
             stick = null;
             setStickKeys(0, false);
         }
+        dpadEnd(t);
+        if (t == rlsTrack) rlsTrack = null;
         if (fanTrack == t) fanTrack = null;
         if (chipsTrack == t) chipsTrack = null;
         dropOwner(t.owner);
@@ -1851,8 +2144,12 @@ public class FpsPad extends View {
         if (roseOverlay) {
             // any mouse movement would move the rose pointer: only the left stick works; other touches
             // wait and act when the rose goes (wakeTouches)
-            if (left && y > BAR_Y * h && stickMode() != SM_NONE) stickDown(t);
-            else t.heldBack = true;
+            if (left && y > BAR_Y * h && leftPadDown(t, x, y)) return;
+            t.heldBack = true;
+            return;
+        }
+        if (rlsOn && rlsHit(x, y)) {                     // the right look stick takes its own touch, anywhere else
+            rlsDown(t);
             return;
         }
         if (sit == SKYDIVE) {
@@ -1862,8 +2159,8 @@ public class FpsPad extends View {
         }
         if (left) {
             if (y <= BAR_Y * h) return;                  // the top bar's strip and BF2's chat lines
-            if (stickMode() != SM_NONE) stickDown(t);
-            else if (sit == GUNNER || sit == PASSENGER) zone(t, rightDrag());   // a second aim area
+            if (leftPadDown(t, x, y)) return;
+            if (sit == GUNNER || sit == PASSENGER) zone(t, rightDrag());   // a second aim area
             else zone(t, D_NONE);                        // becomes the stick when the situation has one
             return;
         }
@@ -1906,8 +2203,17 @@ public class FpsPad extends View {
         t.key = b.key;
         b.fingers++;
         haptic();
+        final BtnCfg cfg = b.cfg;
+        final boolean toggling = toggleOn(b);
+        if (toggling && b.latchOwner != 0) {
+            // TOGGLE: the second press lets the keys go; this finger does nothing else
+            unlatch(b);
+            t.act = A_NONE;
+            t.slideAims = false;
+            return;
+        }
         switch (b.act) {
-            case A_TAP: tap(b.key, 0); break;
+            case A_TAP: if (!toggling) tap(b.key, 0); break;
             case A_KEYS: keyboard(); break;
             case A_FIRE: fireDown(t); break;
             case A_LFIRE: hold(LMB, t.owner, 0); break;
@@ -1954,10 +2260,16 @@ public class FpsPad extends View {
             case A_CELL: if (cellAct(t, b.key) && drawerOpen) setDrawer(false); break;
             default: break;                              // A_ENTER and A_ON_LIFT act at the lift
         }
-        boolean aims = b.act == A_FIRE || b.act == A_AIM || b.act == A_RMB || b.act == A_LALT
-                || (b.act == A_PEDAL && sit != HELI);   // in tilt mode only one flight finger counts (sticks())
-        // the left thumb moves in the left zone: a control there does not turn the view (like the left FIRE)
-        if (aims && b.x < ZONE_X * w && b.y > BAR_Y * h && stickMode() != SM_NONE) aims = false;
+        // COMBO: the second key goes down with the first, held by the same finger (or the same latch)
+        if (cfg != null && cfg.key2 != 0 && b.act != A_NONE) {
+            long at = (cfg.key2 == LMB || cfg.key2 == RMB) && sit == FOOT ? stopSprint() : 0;
+            hold(cfg.key2, t.owner, at);
+        }
+        if (toggling) latch(b);
+        boolean aims = defaultAims(b);
+        // DRAG / SWIPE PASS-THROUGH per control: static ignores the slide, swipe turns the camera with it
+        if (cfg != null && cfg.swipeMode == SW_STATIC) aims = false;
+        else if (cfg != null && cfg.swipeMode == SW_SWIPE) aims = true;
         t.slideAims = aims;
         if (aims) {
             // pressing and sliding aims with the same thumb
@@ -1969,6 +2281,17 @@ public class FpsPad extends View {
             }
         }
     }
+
+    /** The controls whose slide aims by default: FIRE, AIM, RMB, ALT and the pedals, except the left thumb's own. */
+    private boolean defaultAims(Btn b) {
+        boolean aims = b.act == A_FIRE || b.act == A_AIM || b.act == A_RMB || b.act == A_LALT
+                || (b.act == A_PEDAL && sit != HELI);   // in tilt mode only one flight finger counts (sticks())
+        // the left thumb moves in the left zone: a control there does not turn the view (like the left FIRE)
+        if (aims && b.x < ZONE_X * w && b.y > BAR_Y * h && stickMode() != SM_NONE) aims = false;
+        return aims;
+    }
+
+    private static boolean isStatic(Btn b) { return b != null && b.cfg != null && b.cfg.swipeMode == SW_STATIC; }
 
     private void buttonUp(Track t) {
         if (t.stale) return;
@@ -2048,7 +2371,7 @@ public class FpsPad extends View {
         boolean down = k != null && k.sent;
         long upAt = down ? Math.max(now, k.downAt + minHold()) : 0;   // when Shift can go up
         unlockRun();
-        if (stick != null && stickDeflection(stick) >= 0.8f) sprintBlocked = true;
+        if (stick != null && stickDeflection(stick) >= sprintResetMag()) sprintBlocked = true;
         stickMap();
         return down ? upAt + 60 : 0;
     }
@@ -2313,6 +2636,8 @@ public class FpsPad extends View {
                 if (col == 0) return CL_CONSOLE;
                 if (controlMap == 4 && col == 1) return CL_RAMP_UP;     // the LCAC ramp
                 if (controlMap == 4 && col == 2) return CL_RAMP_DOWN;
+                if (col == 1) return CL_SWIPE;                          // (the sea's ramp cells came before)
+                if (col == 3) return CL_GYRO;
                 if (col == 4) return CL_EDIT;
                 return 0;
             default:
@@ -2406,7 +2731,9 @@ public class FpsPad extends View {
                     close = false;
                     break;
                 // posted: down() and onTouchEvent still finish this touch first
-                case CL_EDIT: post(this::startEditor); break;
+                case CL_EDIT: post(this::startPropsMode); break;
+                case CL_GYRO: post(this::toggleGyroPanel); break;
+                case CL_SWIPE: post(this::toggleSwipePanel); break;
                 default:
                     break;
             }
@@ -2534,8 +2861,36 @@ public class FpsPad extends View {
 
     // the left stick
     /** Deflection in stick radii. */
+    private float stickR() { return STICK_R * h * stickRadius; }
+
+    private int stickAlpha(int a) { return alphaAt(a, settings.opacity * stickAlphaPct / 100); }
+
+    private float sprintOn() { return stickSprintPct / 100f; }
+
+    /** Where a raw deflection stops blocking a new sprint after FIRE / AIM ended one (0.8 R at the default). */
+    private float sprintResetMag() { return Math.min(0.8f, sprintOn() - 0.1f); }
+
+    /** A touch may take the stick: anywhere in the left zone, or only inside the ring (the Zone setting). */
+    private boolean stickZoneOk(float x, float y) {
+        if (!stickCircleOnly) return true;
+        float dx = x - stickHomeX * w, dy = y - stickHomeY * h;
+        float r = 1.3f * stickR();
+        return dx * dx + dy * dy <= r * r;
+    }
+
+    /** The stick's centre for a touch: where it landed (floating) or its own place (fixed). */
+    private void stickAnchor(Track t) {
+        if (stickFixed) {
+            t.ax = stickHomeX * w;
+            t.ay = stickHomeY * h;
+        } else {
+            t.ax = t.x;
+            t.ay = t.y;
+        }
+    }
+
     private float stickDeflection(Track t) {
-        float r = STICK_R * h;
+        float r = stickR();
         float dx = (t.x - t.ax) / r, dy = (t.y - t.ay) / r;
         return (float) Math.sqrt(dx * dx + dy * dy);
     }
@@ -2545,14 +2900,13 @@ public class FpsPad extends View {
         unlockRun();                                              // a new left touch ends RUN (not CRUISE/THR)
         stick = t;
         t.kind = T_STICK;
-        t.ax = t.x;
-        t.ay = t.y;
+        stickAnchor(t);
         sector = -1;
         stickMap();
     }
 
     private void stickMove(Track t) {
-        slide(t, 1.6f * STICK_R * h);                            // the base follows the thumb beyond 1.6 R
+        if (!stickFixed) slide(t, 1.6f * stickR());           // a floating base follows the thumb beyond 1.6 R
         if (t == stick) stickMap();
     }
 
@@ -2560,13 +2914,13 @@ public class FpsPad extends View {
         if (t != stick) return;
         // lifting in the notch above the base latches the lock; it holds W before the stick lets go of it
         int kind = lockKind();
-        if (kind != LOCK_NONE && settings.forwardLock && inNotch(t)) latch(kind);
+        if (kind != LOCK_NONE && stickAutoLock && settings.forwardLock && inNotch(t)) latch(kind);
         stick = null;
         stickMap();
     }
 
     private boolean inNotch(Track t) {
-        float r = STICK_R * h;
+        float r = stickR();
         float dx = t.x - t.ax, dy = t.y - (t.ay - 1.4f * r);
         return dx * dx + dy * dy <= 0.35f * r * 0.35f * r;
     }
@@ -2577,15 +2931,26 @@ public class FpsPad extends View {
         int sm = stickMode();
         int old = stickMask, mask = 0;
         if (t != null && !drawerOpen && sm != SM_NONE) {
-            float r = STICK_R * h;
+            float r = stickR();
             float nx = (t.x - t.ax) / r, ny = (t.ay - t.y) / r;          // up is positive
             float mag = (float) Math.sqrt(nx * nx + ny * ny);
+            float raw = mag;                                             // the sprint threshold is a real deflection
+            float dz = stickDeadPct / 100f;
+            if (dz != STICK_DZ0) {
+                // dead zone: nothing inside it, then [dz, 1] runs onto [engage threshold, 1] of the key maps
+                float m2 = mag < dz ? 0f : STICK_DZ0 + (mag - dz) * (1f - STICK_DZ0) / (1f - dz);
+                if (mag > 0f) {
+                    nx *= m2 / mag;
+                    ny *= m2 / mag;
+                }
+                mag = m2;
+            }
             float ang = (float) Math.toDegrees(Math.atan2(nx, ny));      // 0 up, 90 right, -90 left
-            if (mag < 0.8f) sprintBlocked = false;
+            if (raw < sprintResetMag()) sprintBlocked = false;
             switch (sm) {
                 case SM_MOVE: case SM_FREE: case SM_GLIDE:
                     mask = sectorKeys(mag, ang);
-                    if (sm == SM_MOVE && !sprintBlocked && (mask & K_W) != 0 && fullForward(old, mag, ang)) mask |= K_SHIFT;
+                    if (sm == SM_MOVE && stickAutoSprint && !sprintBlocked && (mask & K_W) != 0 && fullForward(old, raw, ang)) mask |= K_SHIFT;
                     break;
                 case SM_CLIMB:
                     if (axis(old, K_W, ny, 0.25f, 0.20f)) mask |= K_W;
@@ -2603,7 +2968,7 @@ public class FpsPad extends View {
                     if (axis(old, K_S, -ny, 0.30f, 0.24f)) mask |= K_S;                // throttle down, air brake
                     if (axis(old, K_A, -nx, 0.30f, 0.24f)) mask |= K_A;                // rudder
                     if (axis(old, K_D, nx, 0.30f, 0.24f)) mask |= K_D;
-                    if ((mask & K_W) != 0 && fullForward(old, mag, ang)) mask |= K_SHIFT;   // afterburner
+                    if (stickAutoSprint && (mask & K_W) != 0 && fullForward(old, raw, ang)) mask |= K_SHIFT;   // afterburner
                     break;
                 case SM_HELI: {
                     // centred sends nothing: BF2's vertical regulator then holds the height. BF2 reads W/S
@@ -2667,9 +3032,11 @@ public class FpsPad extends View {
         return d;
     }
 
-    /** Full forward: 0.95 R or more within 30 deg of straight up (held down to 0.88 R and 36 deg). */
-    private static boolean fullForward(int old, float mag, float ang) {
-        return (old & K_SHIFT) != 0 ? mag >= 0.88f && Math.abs(ang) <= 36f : mag >= 0.95f && Math.abs(ang) <= 30f;
+    /** Full forward: the sprint threshold (95 % R by default) within 30 deg of straight up (held down to 7 % less
+     *  and 36 deg). */
+    private boolean fullForward(int old, float mag, float ang) {
+        float on = sprintOn();
+        return (old & K_SHIFT) != 0 ? mag >= on - 0.07f && Math.abs(ang) <= 36f : mag >= on && Math.abs(ang) <= 30f;
     }
 
     /** keepPress: a key the stick wanted but that never got down still goes down once (a flick). */
@@ -2760,7 +3127,7 @@ public class FpsPad extends View {
                 if (!roseOverlay) {
                     float k = LOOK_SPEED * settings.look / 100f * 2.625f / density;
                     if (bit(ww, 2)) k = k * settings.zoomLook / 100f;
-                    look((t.x - t.lx) * k, (t.y - t.ly) * k);
+                    look((t.x - t.lx) * k * swipeSens(false), (t.y - t.ly) * k * swipeSens(true));
                 }
                 break;
             case D_AIM:
@@ -2808,13 +3175,14 @@ public class FpsPad extends View {
     private void sticks() {
         if (sit == HELI && stick != null && !drawerOpen) stickMap();   // the collective and yaw pulses run on time
         heliCollective();
+        if (dpadTrack != null) dpadUpdate(dpadTrack);     // a closing drawer or a gone finger must not hold a key
         boolean cam = false, any = false;
         Track flightTrack = null;
         for (int i = 0; i < tracks.size(); i++) {
             int d = tracks.valueAt(i).drag;
             if (d == D_CAM) cam = true;
             if (d == D_FLIGHT) flightTrack = tracks.valueAt(i);
-            if (d == D_AIM || d == D_CAM || d == D_FLIGHT) any = true;
+            if (d == D_AIM || d == D_CAM || d == D_FLIGHT || d == D_RLOOK) any = true;
         }
         boolean tilt = heliTilt();
         if (tilt) any = true;
@@ -2835,6 +3203,7 @@ public class FpsPad extends View {
         float vx = 0, vy = 0;
         for (int i = 0; i < tracks.size() && !roseOverlay; i++) {
             Track t = tracks.valueAt(i);
+            float bx = vx, by = vy;                                       // this touch's part gets the situation's gain
             if (t.drag == D_AIM || t.drag == D_CAM) {
                 float perTick = t.drag == D_AIM ? TICK_LAND : sit == HELI ? TICK_HELI : TICK_JET;
                 float rate = perTick * fps * settings.turret / 100f;      // counts per second at full deflection
@@ -2858,6 +3227,25 @@ public class FpsPad extends View {
                 vx += flightCurve(nx) * rate;
                 // a helicopter lowers its nose on mouse down, a jet on mouse up: pushed up = nose down for both
                 vy += flightCurve(ny) * rate * (settings.invertFlight ? -1f : 1f) * (sit == HELI ? -1f : 1f);
+            }
+            if (t.drag == D_RLOOK) {
+                // pushed and held: the view keeps turning, slowly near the centre and fast at the rim
+                float r = rlsR();
+                float nx = (t.x - rlsHomeX * w) / r, ny = (t.y - rlsHomeY * h) / r;
+                float len = (float) Math.sqrt(nx * nx + ny * ny);
+                float dzr = rlsDeadPct / 100f;
+                if (len > dzr && len > 0f) {
+                    float u = Math.min(1f, (len - dzr) / (1f - dzr));
+                    float g = 0.10f * u + 0.90f * u * u;             // progressive: fine near the centre, fast at the rim
+                    float rate = RLS_DEG_PER_S * GYRO_COUNTS_PER_DEG * g;      // counts per second at 1.0x
+                    if (bit(ww, 2)) rate = rate * settings.zoomLook / 100f;
+                    vx += nx / len * rate * rlsSensX;
+                    vy += ny / len * rate * rlsSensY;
+                }
+            }
+            if (t.drag == D_AIM || t.drag == D_CAM || t.drag == D_FLIGHT) {
+                vx = bx + (vx - bx) * swipeSens(false);
+                vy = by + (vy - by) * swipeSens(true);
             }
         }
         if (tilt && !cam && !roseOverlay) {
@@ -2998,7 +3386,7 @@ public class FpsPad extends View {
 
     /** Sticks and triggers (and a d-pad reported as a hat). */
     boolean gamepadMotion(MotionEvent e) {
-        if (editor != null) return true;                 // swallowed while EDIT HUD is open
+        if (editor != null || propsMode) return true;    // swallowed while EDIT HUD is open
         now = SystemClock.uptimeMillis();
         peripheralUsed();
         padLX = e.getAxisValue(MotionEvent.AXIS_X);
@@ -3048,7 +3436,7 @@ public class FpsPad extends View {
 
     /** Buttons and the d-pad. */
     boolean gamepadKey(KeyEvent e) {
-        if (editor != null) return true;
+        if (editor != null || propsMode) return true;
         int action = e.getAction();
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return true;
         if (action == KeyEvent.ACTION_DOWN && e.getRepeatCount() > 0) return true;
@@ -3253,8 +3641,24 @@ public class FpsPad extends View {
     }
 
     @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        viewAttached = true;
+        updateGyroRegistration();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowShown = visibility == View.VISIBLE;
+        updateGyroRegistration();
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
+        windowFocused = hasWindowFocus;
+        updateGyroRegistration();
         if (!hasWindowFocus) {
             // a system dialog or the shade took the screen: nothing may stay pressed
             now = SystemClock.uptimeMillis();
@@ -3268,6 +3672,9 @@ public class FpsPad extends View {
     protected void onDetachedFromWindow() {
         removeCallbacks(serviceRun);
         serviceQueued = false;
+        viewAttached = false;
+        updateGyroRegistration();                        // the listener never outlives the view
+        dismissPopups();
         super.onDetachedFromWindow();
     }
 
@@ -3291,12 +3698,21 @@ public class FpsPad extends View {
 
     void editorBack() {
         if (editor != null) editor.back();
+        else if (propsMode) propsBack();
     }
 
     /** GameActivity's Back key. EDIT HUD takes the presses that start while it is open: true for the down and its
      *  lift, which runs editorBack() (sheets first, then a question before discarding). A Back that went down
      *  before the editor opened is not taken, so its ESC still goes up. */
     boolean editorBackKey(int action) {
+        if (propsMode && action == KeyEvent.ACTION_DOWN) backToProps = true;
+        if (backToProps) {
+            if (action == KeyEvent.ACTION_UP) {
+                backToProps = false;
+                propsBack();
+            }
+            return true;
+        }
         if (!backToEditor && !(editor != null && action == KeyEvent.ACTION_DOWN)) return false;
         if (action == KeyEvent.ACTION_DOWN) {
             backToEditor = true;
@@ -3473,11 +3889,12 @@ public class FpsPad extends View {
             editor.draw(c);
             return;
         }
-        if (hidden()) return;
+        if (hidden() && !propsMode) return;
         long t = SystemClock.uptimeMillis();
         animating = false;
         if (mode == MODE_PLAY) {
             drawGhost(c, t);
+            drawPadElements(c);
             drawSticks(c);
         }
         for (Btn b : all) if (b.act != A_NONE && !b.off) drawButton(c, b, t);
@@ -3489,6 +3906,10 @@ public class FpsPad extends View {
                 if (chipsTrack != null) drawChips(c);
             }
             if (tipText != null && t < tipUntil) drawTip(c);
+        }
+        if (propsMode) {
+            drawProps(c);
+            if (tipText != null && t < tipUntil && mode != MODE_PLAY) drawTip(c);
         }
         if (animating) postInvalidateOnAnimation();
     }
@@ -3510,39 +3931,64 @@ public class FpsPad extends View {
             case A_CELL: lit = b.fingers > 0 || (b.key == CL_SCORE && scoreLatched); break;
             default: lit = b.fingers > 0; break;
         }
+        if (b.latchOwner != 0) lit = true;                 // a latched TOGGLE control stays lit
         // a question waits for an answer (by the control, not the key: the play YES and NO send the same keys)
         Btn o = b.src != null ? b.src : b;
         if ((o == hYes || o == hNo) && bit(cw, 10)) pulse = true;
+        int op = b.cfg != null ? settings.opacity * b.cfg.alpha / 100 : settings.opacity;
+        boolean boxed = b.cfg != null && b.cfg.shape == SHAPE_RECT;
+        float ar = boxed ? RECT_H * b.r : b.r;               // the arcs run on the circle that fits inside
         int k = dim ? 45 : 100;
-        fill.setColor(lit ? Color.argb(alpha(140 * k / 100), 200, 160, 64) : Color.argb(alpha(70 * k / 100), 20, 20, 20));
-        c.drawCircle(b.x, b.y, b.r, fill);
-        ring.setColor(Color.argb(alpha(160 * k / 100), 200, 160, 64));
-        c.drawCircle(b.x, b.y, b.r, ring);
+        fill.setColor(lit ? Color.argb(alphaAt(140 * k / 100, op), 200, 160, 64) : Color.argb(alphaAt(70 * k / 100, op), 20, 20, 20));
+        outline(c, b, 1f, fill);
+        ring.setColor(Color.argb(alphaAt(160 * k / 100, op), 200, 160, 64));
+        outline(c, b, 1f, ring);
         if (pulse) {
             float p = (t % 900) / 900f;
-            ring.setColor(Color.argb(alpha((int) (200 * (1f - p))), 255, 210, 100));
-            c.drawCircle(b.x, b.y, b.r * (1f + 0.25f * p), ring);
+            ring.setColor(Color.argb(alphaAt((int) (200 * (1f - p)), op), 255, 210, 100));
+            outline(c, b, 1f + 0.25f * p, ring);
             animating = true;
         }
         if (spin) {
             // the zoom asked for has not arrived yet
-            rect.set(b.x - b.r * 1.12f, b.y - b.r * 1.12f, b.x + b.r * 1.12f, b.y + b.r * 1.12f);
-            ring.setColor(Color.argb(alpha(220), 255, 210, 100));
+            rect.set(b.x - ar * 1.12f, b.y - ar * 1.12f, b.x + ar * 1.12f, b.y + ar * 1.12f);
+            ring.setColor(Color.argb(alphaAt(220, op), 255, 210, 100));
             c.drawArc(rect, (t % 1000) * 0.36f, 90f, false, ring);
             animating = true;
         }
         if (progress >= 0) {
-            rect.set(b.x - b.r * 1.15f, b.y - b.r * 1.15f, b.x + b.r * 1.15f, b.y + b.r * 1.15f);
-            ring.setColor(Color.argb(alpha(230), 255, 210, 100));
+            rect.set(b.x - ar * 1.15f, b.y - ar * 1.15f, b.x + ar * 1.15f, b.y + ar * 1.15f);
+            ring.setColor(Color.argb(alphaAt(230, op), 255, 210, 100));
             c.drawArc(rect, -90f, 360f * progress, false, ring);
             animating = true;
         }
         // an armed R-CLICK waits for the tap on the map that it turns into a right click there
-        drawLabel(c, b.act == A_RCLICK && rclickArmed ? "TAP MAP" : b.label, b.x, b.y, b.r, k);
+        labelText(c, b.act == A_RCLICK && rclickArmed ? "TAP MAP" : b.label, b.x, b.y, boxed ? 1.2f * b.r : b.r,
+                alphaAt(230 * k / 100, op));
         if (b.act == A_MORE && scoreLatched) {
-            fill.setColor(Color.argb(alpha(230), 255, 210, 100));
+            fill.setColor(Color.argb(alphaAt(230, op), 255, 210, 100));
             c.drawCircle(b.x + b.r * 0.7f, b.y - b.r * 0.7f, b.r * 0.18f, fill);
         }
+    }
+
+    /** The control's outline (circle or rounded rectangle), grown by a factor, drawn with the paint. */
+    private void outline(Canvas c, Btn b, float grow, Paint paint) {
+        if (b.cfg != null && b.cfg.shape == SHAPE_RECT) {
+            float hw = RECT_W * b.r * grow, hh = RECT_H * b.r * grow;
+            rect.set(b.x - hw, b.y - hh, b.x + hw, b.y + hh);
+            float cr = hh * 0.45f;
+            c.drawRoundRect(rect, cr, cr, paint);
+        } else {
+            c.drawCircle(b.x, b.y, b.r * grow, paint);
+        }
+    }
+
+    /** How far a point is from the control's centre, relative to its size; at most 1.3 is a hit. */
+    private float btnScore(Btn b, float x, float y) {
+        float dx = x - b.x, dy = y - b.y;
+        if (b.cfg != null && b.cfg.shape == SHAPE_RECT)
+            return Math.max(Math.abs(dx) / (RECT_W * b.r), Math.abs(dy) / (RECT_H * b.r));
+        return (float) Math.sqrt(dx * dx + dy * dy) / b.r;
     }
 
     /** A control in the editor's preview, drawn like an unlit control at no less than full opacity; k: percent of
@@ -3608,16 +4054,16 @@ public class FpsPad extends View {
     private void drawSticks(Canvas c) {
         Track s = stick;
         if (s != null && stickMode() != SM_NONE && !drawerOpen) {
-            float r = STICK_R * h;
-            fill.setColor(Color.argb(alpha(50), 20, 20, 20));
+            float r = stickR();
+            fill.setColor(Color.argb(stickAlpha(50), 20, 20, 20));
             c.drawCircle(s.ax, s.ay, r, fill);
-            ring.setColor(Color.argb(alpha(160), 200, 160, 64));
+            ring.setColor(Color.argb(stickAlpha(160), 200, 160, 64));
             c.drawCircle(s.ax, s.ay, r, ring);
-            if (lockKind() != LOCK_NONE && settings.forwardLock) {
-                ring.setColor(Color.argb(alpha(110), 200, 160, 64));
+            if (lockKind() != LOCK_NONE && stickAutoLock && settings.forwardLock) {
+                ring.setColor(Color.argb(stickAlpha(110), 200, 160, 64));
                 c.drawCircle(s.ax, s.ay - 1.4f * r, 0.35f * r, ring);
             }
-            knob(c, s, r, 200, 160, 64);
+            knob(c, s, r, 200, 160, 64, 0.4f * stickKnob, stickAlpha(120));
         }
         for (int i = 0; i < tracks.size(); i++) {
             Track t = tracks.valueAt(i);
@@ -3650,30 +4096,37 @@ public class FpsPad extends View {
     }
 
     private void knob(Canvas c, Track t, float r, int red, int green, int blue) {
+        knob(c, t, r, red, green, blue, 0.4f, alpha(120));
+    }
+
+    private void knob(Canvas c, Track t, float r, int red, int green, int blue, float cap, int a) {
         float dx = t.x - t.ax, dy = t.y - t.ay;
         float d = (float) Math.sqrt(dx * dx + dy * dy);
         if (d > r) {
             dx = dx * r / d;
             dy = dy * r / d;
         }
-        fill.setColor(Color.argb(alpha(120), red, green, blue));
-        c.drawCircle(t.ax + dx, t.ay + dy, r * 0.4f, fill);
+        fill.setColor(Color.argb(a, red, green, blue));
+        c.drawCircle(t.ax + dx, t.ay + dy, r * cap, fill);
     }
 
     /** The jet and helicopter always show where the stick is and what it does; the other sticks for 3 s
      *  after the situation changes. */
     private void drawGhost(Canvas c, long t) {
-        if (!settings.hints || stick != null || roseOverlay || drawerOpen) return;
+        if (stick != null || roseOverlay || drawerOpen) return;
         int sm = stickMode();
         if (sm == SM_NONE) return;
-        if (sit != JET && sit != HELI && t >= ghostUntil) return;
-        float x = 0.17f * w, y = 0.70f * h, r = STICK_R * h, m = 0.03f * h;
-        fill.setColor(Color.argb(alpha(25), 20, 20, 20));
+        // a fixed stick is always on the screen; a floating one is only hinted for a moment
+        if (!stickFixed && (!settings.hints || (sit != JET && sit != HELI && t >= ghostUntil))) return;
+        float x = stickHomeX * w, y = stickHomeY * h, r = stickR(), m = 0.03f * h;
+        float fade = stickFixed ? 2f : 1f;
+        fill.setColor(Color.argb(stickAlpha((int) (25 * fade)), 20, 20, 20));
         c.drawCircle(x, y, r, fill);
-        ring.setColor(Color.argb(alpha(70), 200, 160, 64));
+        ring.setColor(Color.argb(stickAlpha((int) (70 * fade)), 200, 160, 64));
         c.drawCircle(x, y, r, ring);
-        fill.setColor(Color.argb(alpha(45), 200, 160, 64));
-        c.drawCircle(x, y, r * 0.4f, fill);
+        fill.setColor(Color.argb(stickAlpha((int) (45 * fade)), 200, 160, 64));
+        c.drawCircle(x, y, r * 0.4f * stickKnob, fill);
+        if (!settings.hints) return;
         if (sm == SM_JET || sm == SM_HELI) {
             if (!pedalMode) {                            // with pedals THR+ / THR- (UP / DOWN) are buttons
                 drawSmall(c, sm == SM_JET ? "THR+" : "UP", x, y - r - m, r, 150);
@@ -3712,7 +4165,7 @@ public class FpsPad extends View {
                     dim = !lit && bit(sw, 8 + i);
                 } else {
                     label = id == CL_CMDR && !bit(cw, 11) ? "SQUADS" : CELL_LABELS[id];
-                    lit = id == CL_SCORE && scoreLatched;
+                    lit = (id == CL_SCORE && scoreLatched) || (id == CL_GYRO && gyroEnabled);
                 }
                 int k = dim ? 45 : 100;
                 rect.set(x - hw, y - hh, x + hw, y + hh);
@@ -3782,5 +4235,1636 @@ public class FpsPad extends View {
         c.drawRoundRect(rect, size * 0.5f, size * 0.5f, fill);
         text.setColor(Color.argb(alpha(240), 255, 230, 160));
         c.drawText(tipText, x, y + size * 0.3f, text);
+    }
+
+
+    // ================================================================================================
+    // Saved settings: per-button config, duplicates, gyroscope
+    // ================================================================================================
+
+    private void loadHudConfig() {
+        gyroEnabled = prefs.getBoolean("gyro.enabled", false);
+        gyroMode = Math.max(GYRO_ALWAYS, Math.min(GYRO_FIRE, prefs.getInt("gyro.mode", GYRO_ALWAYS)));
+        gyroSensitivityX = Math.max(0.1f, Math.min(5f, prefs.getFloat("gyro.sx", 1f)));
+        gyroSensitivityY = Math.max(0.1f, Math.min(5f, prefs.getFloat("gyro.sy", 1f)));
+        gyroInvertY = prefs.getBoolean("gyro.invy", false);
+        stickFixed = prefs.getBoolean("stick.fixed", false);
+        stickRadius = Math.max(0.5f, Math.min(1.6f, prefs.getFloat("stick.radius", 1f)));
+        stickKnob = Math.max(0.5f, Math.min(1.5f, prefs.getFloat("stick.knob", 1f)));
+        stickAlphaPct = Math.max(10, Math.min(100, prefs.getInt("stick.alpha", 100)));
+        stickDeadPct = Math.max(0, Math.min(50, prefs.getInt("stick.dead", 22)));
+        stickSprintPct = Math.max(70, Math.min(100, prefs.getInt("stick.sprint", 95)));
+        stickCircleOnly = prefs.getBoolean("stick.circle", false);
+        stickHomeX = Math.max(0.05f, Math.min(0.45f, prefs.getFloat("stick.hx", 0.17f)));
+        stickHomeY = Math.max(0.40f, Math.min(0.95f, prefs.getFloat("stick.hy", 0.70f)));
+        stickAutoSprint = prefs.getBoolean("stick.autosprint", false);
+        stickAutoLock = prefs.getBoolean("stick.autolock", false);
+        dpadOn = prefs.getBoolean("dpad.on", false);
+        dpadShared = prefs.getBoolean("dpad.shared", true);
+        dpadFloat = prefs.getBoolean("dpad.float", false);
+        dpadHomeX = Math.max(0.05f, Math.min(0.45f, prefs.getFloat("dpad.hx", 0.17f)));
+        dpadHomeY = Math.max(0.40f, Math.min(0.95f, prefs.getFloat("dpad.hy", 0.70f)));
+        dpadRadius = Math.max(0.5f, Math.min(1.6f, prefs.getFloat("dpad.radius", 1f)));
+        dpadAlphaPct = Math.max(10, Math.min(100, prefs.getInt("dpad.alpha", 100)));
+        dpadDeadPct = Math.max(5, Math.min(60, prefs.getInt("dpad.dead", 25)));
+        dpadDiagDeg = Math.max(20, Math.min(70, prefs.getInt("dpad.diag", 45)));
+        rlsOn = prefs.getBoolean("rls.on", false);
+        rlsHomeX = Math.max(0.55f, Math.min(0.95f, prefs.getFloat("rls.hx", 0.83f)));
+        rlsHomeY = Math.max(0.25f, Math.min(0.95f, prefs.getFloat("rls.hy", 0.62f)));
+        rlsRadius = Math.max(0.5f, Math.min(1.6f, prefs.getFloat("rls.radius", 1f)));
+        rlsAlphaPct = Math.max(10, Math.min(100, prefs.getInt("rls.alpha", 100)));
+        rlsDeadPct = Math.max(0, Math.min(40, prefs.getInt("rls.dead", 8)));
+        rlsSensX = Math.max(1f, Math.min(15f, prefs.getFloat("rls.sx", 4f)));
+        rlsSensY = Math.max(1f, Math.min(15f, prefs.getFloat("rls.sy", 4f)));
+        for (int i = 0; i < SWIPE_SLOTS; i++) {
+            swipeSensX[i] = Math.max(0.1f, Math.min(4f, prefs.getFloat("swipe.x." + i, 1f)));
+            swipeSensY[i] = Math.max(0.1f, Math.min(4f, prefs.getFloat("swipe.y." + i, 1f)));
+        }
+        String json = prefs.getString(PREF_HUD, null);
+        if (json == null) return;
+        try {
+            JSONObject root = new JSONObject(json);
+            nextUid = Math.max(1, root.optInt("next", 1));
+            JSONObject c = root.optJSONObject("cfg");
+            if (c != null) {
+                Iterator<String> it = c.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    JSONObject o = c.optJSONObject(k);
+                    if (o != null) cfgs.put(k, BtnCfg.from(o));
+                }
+            }
+            JSONArray us = root.optJSONArray("users");
+            if (us != null) {
+                for (int i = 0; i < us.length(); i++) {
+                    JSONObject o = us.optJSONObject(i);
+                    if (o == null) continue;
+                    UserCopy u = new UserCopy();
+                    u.uid = o.optString("uid", "");
+                    u.src = o.optString("src", "");
+                    u.x = Math.max(0.03f, Math.min(0.97f, (float) o.optDouble("x", 0.5)));
+                    u.y = Math.max(0.05f, Math.min(0.95f, (float) o.optDouble("y", 0.5)));
+                    if (u.uid.length() > 0 && u.src.length() > 0) userCopies.add(u);
+                }
+            }
+        } catch (JSONException e) {
+            GameActivity.log("[touch] button settings unreadable: " + e.getMessage());
+        }
+    }
+
+    private void saveHudConfig() {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("v", 1);
+            root.put("next", nextUid);
+            JSONObject c = new JSONObject();
+            for (String k : cfgs.keySet()) {
+                BtnCfg v = cfgs.get(k);
+                if (v != null && !v.plain()) c.put(k, v.json());
+            }
+            root.put("cfg", c);
+            JSONArray us = new JSONArray();
+            for (UserCopy u : userCopies) {
+                JSONObject o = new JSONObject();
+                o.put("uid", u.uid);
+                o.put("src", u.src);
+                o.put("x", (double) u.x);
+                o.put("y", (double) u.y);
+                us.put(o);
+            }
+            root.put("users", us);
+            prefs.edit().putString(PREF_HUD, root.toString()).apply();
+        } catch (JSONException e) {
+            GameActivity.log("[touch] button settings not saved: " + e.getMessage());
+        }
+    }
+
+    private void saveGyro() {
+        prefs.edit().putBoolean("gyro.enabled", gyroEnabled).putInt("gyro.mode", gyroMode)
+                .putFloat("gyro.sx", gyroSensitivityX).putFloat("gyro.sy", gyroSensitivityY)
+                .putBoolean("gyro.invy", gyroInvertY).apply();
+    }
+
+    private static String cfgKey(Btn b) { return b.id != null ? b.id : b.uid; }
+
+    private BtnCfg cfgFor(Btn b) {
+        String k = cfgKey(b);
+        BtnCfg c = k == null ? null : cfgs.get(k);
+        if (c == null) {
+            c = new BtnCfg();
+            if (k != null) cfgs.put(k, c);
+        }
+        b.cfg = c;
+        return c;
+    }
+
+    private void bindCfgs() {
+        for (Btn b : all) {
+            String k = cfgKey(b);
+            b.cfg = k == null ? null : cfgs.get(k);
+        }
+    }
+
+    private static String bindName(int code) {
+        if (code == 0) return "AUTO";
+        for (int i = 0; i < BIND_CODES.length; i++) if (BIND_CODES[i] == code) return BIND_NAMES[i];
+        return "KEY " + code;
+    }
+
+    /** The next (dir 1) or previous (-1) key in the list; 0 (AUTO / NONE) sits before the first and after the last. */
+    private static int cycleBind(int code, int dir) {
+        int idx = -1;
+        for (int i = 0; i < BIND_CODES.length; i++) if (BIND_CODES[i] == code) idx = i;
+        idx += dir;
+        if (idx < -1) idx = BIND_CODES.length - 1;
+        else if (idx >= BIND_CODES.length) idx = -1;
+        return idx < 0 ? 0 : BIND_CODES[idx];
+    }
+
+    // ================================================================================================
+    // TOGGLE: one press holds the keys, the next one lets them go
+    // ================================================================================================
+
+    private static boolean toggleable(int act) {
+        return act == A_TAP || act == A_HOLD || act == A_FIRE || act == A_LFIRE || act == A_RMB || act == A_LALT
+                || act == A_JUMP;
+    }
+
+    private boolean toggleOn(Btn b) {
+        return b.cfg != null && b.cfg.trigger == TRIG_TOGGLE && mode != MODE_MENU && toggleable(b.act);
+    }
+
+    private int[] toggleKeys(Btn b) {
+        int first;
+        switch (b.act) {
+            case A_FIRE: case A_LFIRE: first = LMB; break;
+            case A_RMB: case A_LALT: first = RMB; break;
+            case A_JUMP: first = SPACE; break;
+            default: first = b.key; break;
+        }
+        int second = b.cfg != null ? b.cfg.key2 : 0;
+        if (second != 0 && second != first) return new int[] {first, second};
+        return new int[] {first};
+    }
+
+    private long allocLatch() {
+        for (int bit = LATCH_FIRST; bit <= LATCH_LAST; bit++) {
+            long own = 1L << bit;
+            if ((latchUsed & own) == 0) {
+                latchUsed |= own;
+                return own;
+            }
+        }
+        return OWN_LATCH_SHARED;
+    }
+
+    /** The finger's keys stay down after its lift: they move to the control's own latch owner. */
+    private void latch(Btn b) {
+        int[] codes = toggleKeys(b);
+        long own = allocLatch();
+        b.latchOwner = own;
+        b.latchKeys = codes;
+        for (int code : codes) if (code != 0) hold(code, own, 0);
+    }
+
+    private void unlatch(Btn b) {
+        long own = b.latchOwner;
+        int[] codes = b.latchKeys;
+        b.latchOwner = 0;
+        b.latchKeys = null;
+        if (own == 0) return;
+        if (own != OWN_LATCH_SHARED) latchUsed &= ~own;
+        if (codes != null) for (int code : codes) if (code != 0) release(code, own);
+    }
+
+    private void clearLatches() {
+        for (Btn b : all) if (b.latchOwner != 0) unlatch(b);
+        latchUsed = 0;
+    }
+
+    // ================================================================================================
+    // Gyroscope
+    // ================================================================================================
+
+    boolean gyroAvailable() { return gyroSensor != null; }
+
+    void setGyroEnabled(boolean on) {
+        gyroEnabled = on;
+        gyroRestX = gyroRestY = 0f;
+        updateGyroRegistration();
+        saveGyro();
+    }
+
+    void setGyroMode(int m) {
+        gyroMode = Math.max(GYRO_ALWAYS, Math.min(GYRO_FIRE, m));
+        saveGyro();
+    }
+
+    void setGyroSensitivity(float x, float y) {
+        gyroSensitivityX = Math.max(0.1f, Math.min(5f, x));
+        gyroSensitivityY = Math.max(0.1f, Math.min(5f, y));
+        saveGyro();
+    }
+
+    void setGyroInvertY(boolean on) {
+        gyroInvertY = on;
+        saveGyro();
+    }
+
+    /** GameActivity.onPause(): the gyroscope listener goes (no battery use, no leak while the app is away). */
+    public void pauseSensors() {
+        sensorsPaused = true;
+        updateGyroRegistration();
+    }
+
+    /** GameActivity.onResume(). */
+    public void resumeSensors() {
+        sensorsPaused = false;
+        updateGyroRegistration();
+    }
+
+    /** The listener is registered only while the gyroscope is on, the view is attached, shown and has the window
+     *  focus, and the activity is not paused; every other moment it is unregistered. */
+    private void updateGyroRegistration() {
+        boolean want = gyroEnabled && gyroSensor != null && sensorManager != null && viewAttached && windowFocused
+                && windowShown && !sensorsPaused;
+        if (want == gyroRegistered) return;
+        if (want) {
+            gyroLastTs = 0;
+            gyroRestX = gyroRestY = 0f;
+            gyroRegistered = sensorManager.registerListener(gyroListener, gyroSensor, SensorManager.SENSOR_DELAY_GAME);
+        } else {
+            sensorManager.unregisterListener(gyroListener);
+            gyroRegistered = false;
+        }
+    }
+
+    private int currentRotation() {
+        Display d = getDisplay();
+        if (d == null) {
+            WindowManager wm = (WindowManager) getContext().getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) d = wm.getDefaultDisplay();
+        }
+        return d != null ? d.getRotation() : Surface.ROTATION_90;
+    }
+
+    private int gyroRotation() {
+        long t = SystemClock.uptimeMillis();
+        if (t - rotationAt > 250) {
+            rotationAt = t;
+            displayRotation = currentRotation();
+        }
+        return displayRotation;
+    }
+
+    private static float gyroDead(float v) {
+        float a = Math.abs(v);
+        return a < GYRO_DEAD ? 0f : Math.signum(v) * (a - GYRO_DEAD);
+    }
+
+    private boolean gyroHeld(int a1, int a2) {
+        for (int i = 0; i < tracks.size(); i++) {
+            Track t = tracks.valueAt(i);
+            if (t.kind == T_BUTTON && !t.stale && (t.act == a1 || t.act == a2)) return true;
+        }
+        return false;
+    }
+
+    /** Whether the gyroscope may move the view now: the mode (always / only AIM / only FIRE) and the game state. */
+    private boolean gyroActive() {
+        if (!gyroEnabled || editor != null || propsMode || !inGame || mode != MODE_PLAY || roseOverlay || drawerOpen
+                || scoreLatched) return false;
+        switch (gyroMode) {
+            case GYRO_AIM: return zoomed || aimWish || gyroHeld(A_AIM, A_AIM);
+            case GYRO_FIRE: return isDown(LMB) || gyroHeld(A_FIRE, A_LFIRE);
+            default: return true;
+        }
+    }
+
+    /** One gyroscope sample (rad/s about the device's x, y, z). The rates are turned to the screen's axes first, so
+     *  a phone held in landscape either way turns the view the same way, then they go to the same look() as a
+     *  finger's drag. */
+    private void gyroEvent(SensorEvent ev) {
+        if (ev.values == null || ev.values.length < 3) return;
+        long ts = ev.timestamp;
+        float dt = gyroLastTs == 0 ? 0f : (ts - gyroLastTs) * 1e-9f;
+        gyroLastTs = ts;
+        if (dt <= 0f || dt > 0.1f) return;                   // the first sample, or a gap (the sensor was off)
+        if (!gyroActive()) {
+            gyroRestX = gyroRestY = 0f;
+            return;
+        }
+        float vx = ev.values[0], vy = ev.values[1];
+        float rx, ry;       // angular rate about the screen's right axis (pitch) and its up axis (yaw)
+        switch (gyroRotation()) {
+            case Surface.ROTATION_90:  rx = -vy; ry = vx; break;
+            case Surface.ROTATION_180: rx = -vx; ry = -vy; break;
+            case Surface.ROTATION_270: rx = vy; ry = -vx; break;
+            default: rx = vx; ry = vy; break;
+        }
+        rx = gyroDead(rx);
+        ry = gyroDead(ry);
+        if (rx == 0f && ry == 0f) return;
+        float k = GYRO_RAD_TO_DEG * GYRO_COUNTS_PER_DEG * dt;
+        if (bit(ww, 2)) k = k * settings.zoomLook / 100f;     // a zoomed weapon turns slower, as a drag does
+        // turning the phone right (clockwise from above) is a negative rate about the up axis; pitching its top
+        // edge up is a positive rate about the right axis and moves the mouse up (negative y)
+        gyroRestX += -ry * k * gyroSensitivityX;
+        gyroRestY += -rx * k * gyroSensitivityY * (gyroInvertY ? -1f : 1f);
+        int sx = (int) gyroRestX, sy = (int) gyroRestY;       // whole counts; the rest waits for the next sample
+        gyroRestX -= sx;
+        gyroRestY -= sy;
+        look(sx, sy);
+    }
+
+    // ================================================================================================
+    // EDIT HUD+: the live controls, tap one to edit it
+    // ================================================================================================
+
+    private static final String[] BAR_LABELS = {"LAYOUT", "GYRO", "SWIPE", "ADD", "DONE"};
+
+    private float barX(int i) { return (0.14f + 0.105f * i) * w; }
+
+    private float barY() { return 0.93f * h; }
+
+    private int barAt(float x, float y) {
+        for (int i = 0; i < BAR_LABELS.length; i++)
+            if (Math.abs(x - barX(i)) <= 0.05f * w && Math.abs(y - barY()) <= 0.055f * h) return i;
+        return -1;
+    }
+
+    /** EDIT HUD (MORE): every control on the screen can be tapped for its properties; LAYOUT opens the old editor
+     *  (places, sizes and levels per situation), GYRO the gyroscope panel. */
+    void startPropsMode() {
+        if (propsMode || editor != null || w <= 0 || h <= 0) return;
+        now = SystemClock.uptimeMillis();
+        releaseAll(true);                                // nothing stays pressed, no finger, latch or lock is left
+        lastFirePress = 0;
+        padLX = padLY = padRX = padRY = padClimb = 0;
+        peripheralAt = 0;
+        propsMode = true;
+        propsSel = null;
+        propsPointer = -1;
+        propsBarHit = -1;
+        propsDown = null;
+        padNote("TAP A CONTROL TO EDIT IT");
+        service();
+        invalidate();
+    }
+
+    private void stopPropsMode() {
+        if (!propsMode) return;
+        dismissPopups();
+        saveHudConfig();
+        propsMode = false;
+        propsSel = null;
+        propsPointer = -1;
+        propsBarHit = -1;
+        propsDown = null;
+        propsDragging = false;
+        now = SystemClock.uptimeMillis();
+        releaseAll(false);
+        layout();
+        poll();
+        invalidate();
+    }
+
+    private void propsBack() {
+        if (propsPopup != null || gyroPopup != null || swipePopup != null) {
+            dismissPopups();
+            propsSel = null;
+            propsElem = -1;
+            invalidate();
+        } else {
+            stopPropsMode();
+        }
+    }
+
+    private void padNote(String message) {
+        tipText = message;
+        tipUntil = SystemClock.uptimeMillis() + 2500;
+        invalidate();
+    }
+
+    private Btn propsHit(float x, float y) {
+        Btn best = null;
+        float bestScore = 1.3f;
+        for (Btn b : all) {
+            if (b.act == A_NONE || b.tierHide || b.r <= 0) continue;
+            float score = btnScore(b, x, y);
+            if (score <= bestScore) {
+                best = b;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    private UserCopy userCopyOf(String uid) {
+        for (UserCopy u : userCopies) if (u.uid.equals(uid)) return u;
+        return null;
+    }
+
+    private boolean propsTouch(MotionEvent e) {
+        now = SystemClock.uptimeMillis();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                propsPointer = e.getPointerId(0);
+                float x = e.getX(), y = e.getY();
+                propsBarHit = barAt(x, y);
+                propsDown = null;
+                propsDragging = false;
+                propsElemDown = -1;
+                if (propsBarHit < 0) {
+                    Btn b = propsHit(x, y);
+                    if (b != null) {
+                        propsDown = b;
+                        propsPx = x;
+                        propsPy = y;
+                        propsSel = b;
+                        propsElem = -1;
+                        haptic();
+                        showPropsPanel(b);
+                    } else {
+                        int[] hits = elemHits(x, y);
+                        if (hits.length > 0) {
+                            // the left stick, D-pad and right look stick may lie on each other: the selected one
+                            // is dragged and a tap on the same spot goes on to the layer below it
+                            propsPx = x;
+                            propsPy = y;
+                            propsSel = null;
+                            int pick = hits[0];
+                            propsElemCycle = false;
+                            for (int e2 : hits) {
+                                if (e2 == propsElem && propsPopup != null) {
+                                    pick = e2;
+                                    propsElemCycle = hits.length > 1;
+                                }
+                            }
+                            propsElem = pick;
+                            propsElemDown = pick;
+                            haptic();
+                            showElemPanel(pick);
+                        } else {
+                            dismissProps();                  // a tap on nothing closes the panel
+                            propsSel = null;
+                            propsElem = -1;
+                        }
+                    }
+                }
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                int i = e.findPointerIndex(propsPointer);
+                if (i >= 0 && propsElemDown >= 0) {
+                    float x = e.getX(i), y = e.getY(i);
+                    if (!propsDragging && Math.hypot(x - propsPx, y - propsPy) > 0.025f * h) {
+                        propsDragging = true;
+                        propsElemCycle = false;
+                        dismissProps();
+                    }
+                    if (propsDragging) setElemPos(propsElemDown, x / w, y / h);
+                    break;
+                }
+                if (i < 0 || propsDown == null || propsDown.uid == null) break;   // only duplicates move here
+                float x = e.getX(i), y = e.getY(i);
+                if (!propsDragging && Math.hypot(x - propsPx, y - propsPy) > 0.025f * h) {
+                    propsDragging = true;
+                    dismissProps();
+                }
+                if (propsDragging) {
+                    propsDown.px = Math.max(0.03f, Math.min(0.97f, x / w));
+                    propsDown.py = Math.max(0.05f, Math.min(0.95f, y / h));
+                    UserCopy u = userCopyOf(propsDown.uid);
+                    if (u != null) {
+                        u.x = propsDown.px;
+                        u.y = propsDown.py;
+                    }
+                    placeOne(propsDown);
+                }
+                break;
+            }
+            case MotionEvent.ACTION_UP: {
+                int i = e.findPointerIndex(propsPointer);
+                float x = i >= 0 ? e.getX(i) : e.getX(), y = i >= 0 ? e.getY(i) : e.getY();
+                int bar = propsBarHit;
+                Btn moved = propsDragging ? propsDown : null;
+                if (propsElemDown >= 0) {
+                    int el = propsElemDown;
+                    propsElemDown = -1;
+                    if (propsDragging) {
+                        saveStick();
+                        saveElements();
+                        showElemPanel(el);
+                    } else if (propsElemCycle) {
+                        int[] hits = elemHits(propsPx, propsPy);
+                        for (int k = 0; k < hits.length; k++) {
+                            if (hits[k] == el) {
+                                propsElem = hits[(k + 1) % hits.length];
+                                showElemPanel(propsElem);
+                                break;
+                            }
+                        }
+                    }
+                    propsElemCycle = false;
+                    propsDragging = false;
+                    propsPointer = -1;
+                    break;
+                }
+                propsBarHit = -1;
+                propsDown = null;
+                propsDragging = false;
+                propsPointer = -1;
+                if (bar >= 0) {
+                    if (barAt(x, y) == bar) propsBarAction(bar);
+                } else if (moved != null) {
+                    saveHudConfig();
+                    showPropsPanel(moved);
+                }
+                break;
+            }
+            case MotionEvent.ACTION_CANCEL:
+                propsElemDown = -1;
+                propsBarHit = -1;
+                propsDown = null;
+                propsDragging = false;
+                propsPointer = -1;
+                break;
+            default:
+                break;
+        }
+        invalidate();
+        return true;
+    }
+
+    private void propsBarAction(int bar) {
+        haptic();
+        switch (bar) {
+            case 0:
+                stopPropsMode();
+                post(this::startEditor);
+                break;
+            case 1:
+                toggleGyroPanel();
+                break;
+            case 2:
+                toggleSwipePanel();
+                break;
+            case 3:
+                showElementsPanel();
+                break;
+            default:
+                stopPropsMode();
+                break;
+        }
+    }
+
+    private void drawProps(Canvas c) {
+        float stroke = ring.getStrokeWidth();
+        for (Btn b : all) {
+            if (b.act == A_NONE || b.r <= 0 || b.tierHide) continue;
+            boolean sel = b == propsSel;
+            if (b.off) {                                  // hidden by the player: a ghost, so it can be brought back
+                fill.setColor(Color.argb(70, 20, 20, 20));
+                outline(c, b, 1f, fill);
+                labelText(c, b.label, b.x, b.y, b.r, 110);
+            }
+            ring.setColor(sel ? Color.argb(255, 255, 255, 255) : Color.argb(170, 110, 190, 255));
+            ring.setStrokeWidth(sel ? stroke * 2.2f : stroke);
+            outline(c, b, 1.14f, ring);
+        }
+        ring.setStrokeWidth(stroke);
+        for (int e = 0; e < 3; e++) {                  // the stick and the pads: tap one, drag it to move it
+            if (!elemOn(e)) continue;
+            boolean sel = (propsElem == e && propsPopup != null) || propsElemDown == e;
+            float cx = elemX(e) * w, cy = elemY(e) * h, r = elemR(e);
+            fill.setColor(Color.argb(50, 20, 20, 20));
+            c.drawCircle(cx, cy, r, fill);
+            ring.setColor(sel ? Color.argb(255, 255, 255, 255)
+                    : e == E_DPAD ? Color.argb(190, 120, 230, 140) : e == E_RLS ? Color.argb(190, 255, 170, 70)
+                    : Color.argb(170, 110, 190, 255));
+            ring.setStrokeWidth(sel ? stroke * 2.2f : stroke);
+            c.drawCircle(cx, cy, r, ring);
+            ring.setStrokeWidth(stroke);
+            String name = e == E_DPAD ? "D-PAD" : e == E_RLS ? "R-LOOK" : stickFixed ? "STICK FIXED" : "STICK FLOAT";
+            labelText(c, name, cx, cy + (e == E_DPAD ? 0.35f : e == E_RLS ? 0f : -0.35f) * r, r * 0.8f, 230);
+        }
+        float hw = 0.05f * w, hh = 0.055f * h;
+        for (int i = 0; i < BAR_LABELS.length; i++) {
+            float x = barX(i), y = barY();
+            rect.set(x - hw, y - hh, x + hw, y + hh);
+            boolean lit = propsBarHit == i || (i == 1 && gyroEnabled);
+            fill.setColor(lit ? Color.argb(235, 200, 160, 64) : Color.argb(225, 20, 22, 16));
+            c.drawRoundRect(rect, hh, hh, fill);
+            ring.setColor(Color.argb(240, 200, 160, 64));
+            c.drawRoundRect(rect, hh, hh, ring);
+            labelText(c, BAR_LABELS[i], x, y, hw * 0.9f, lit ? 255 : 235);
+        }
+        labelText(c, "EDIT HUD: TAP A CONTROL OR RING", barX(2), barY() - 1.75f * hh, 0.22f * w, 230);
+    }
+
+    /** Adds, removes or changes controls: the lists are built again from the saved levels and the duplicates. */
+    private void rebuildButtons(String reselectKey) {
+        clearLatches();
+        buildCustom();
+        for (Btn b : all) {
+            b.act = A_NONE;
+            b.seen = 0;
+        }
+        if (chain != null) applyLayout();
+        layout();
+        propsSel = null;
+        if (reselectKey != null) {
+            for (Btn b : all) {
+                if (reselectKey.equals(cfgKey(b))) {
+                    propsSel = b;
+                    break;
+                }
+            }
+        }
+        invalidate();
+    }
+
+    private void duplicateButton(Btn b) {
+        Btn root = b.src != null ? b.src : b;
+        String srcId = root.id != null ? root.id : (b.src == null && b.uid != null ? SHIFT_SRC : null);
+        if (srcId == null) {
+            padNote("THIS CONTROL CAN'T BE DUPLICATED");
+            return;
+        }
+        UserCopy u = new UserCopy();
+        u.uid = "u" + nextUid++;
+        u.src = srcId;
+        float nx = b.px + 2.4f * b.r / w;
+        if (nx > 0.93f) nx = b.px - 2.4f * b.r / w;
+        u.x = Math.max(0.05f, Math.min(0.95f, nx));
+        u.y = b.py;
+        BtnCfg copy = b.cfg != null ? b.cfg.copy() : new BtnCfg();
+        cfgs.put(u.uid, copy);
+        userCopies.add(u);
+        saveHudConfig();
+        dismissProps();
+        rebuildButtons(u.uid);
+        if (propsSel != null) showPropsPanel(propsSel);
+        padNote("DUPLICATED: DRAG THE COPY TO MOVE IT");
+    }
+
+    private void deleteButton(Btn b) {
+        Btn root = b.src != null ? b.src : b;
+        if (b.uid != null) {
+            UserCopy u = userCopyOf(b.uid);
+            if (u != null) userCopies.remove(u);
+            cfgs.remove(b.uid);
+            saveHudConfig();
+            dismissProps();
+            rebuildButtons(null);
+            padNote("DELETED");
+            return;
+        }
+        if (root == bMore) {
+            padNote("MORE CAN'T BE HIDDEN");
+            return;
+        }
+        BtnCfg c = cfgFor(b);
+        c.hidden = !c.hidden;
+        saveHudConfig();
+        propsRelayout();
+        showPropsPanel(b);
+        padNote(c.hidden ? "HIDDEN: TAP IT AGAIN TO SHOW IT" : "SHOWN");
+    }
+
+    private void propsRelayout() {
+        layout();
+        invalidate();
+    }
+
+    private boolean effectiveSwipe(Btn b, BtnCfg cfg) {
+        return cfg.swipeMode == SW_AUTO ? defaultAims(b) : cfg.swipeMode == SW_SWIPE;
+    }
+
+    private static String propsTitle(Btn b) {
+        String n = b.label != null && b.label.length() > 0 ? b.label : (b.id != null ? b.id : "CONTROL");
+        return (b.uid != null ? "COPY OF " : "") + n;
+    }
+
+    // ================================================================================================
+    // Panels (small popups that leave the game window's focus alone)
+    // ================================================================================================
+
+    private interface SliderCb { void on(int v, boolean commit); }
+
+    private int dp(float v) { return (int) (v * density + 0.5f); }
+
+    private LinearLayout panelRoot() {
+        LinearLayout col = new LinearLayout(getContext());
+        col.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(10);
+        col.setPadding(pad, pad, pad, pad);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xF0121410);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), 0xFFC8A040);
+        col.setBackground(bg);
+        return col;
+    }
+
+    private TextView uiText(String s) {
+        TextView t = new TextView(getContext());
+        t.setText(s);
+        t.setTextColor(0xFFFFE6A0);
+        t.setTextSize(13f);
+        return t;
+    }
+
+    private TextView uiTitle(String s) {
+        TextView t = uiText(s);
+        t.setTextSize(16f);
+        t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
+        t.setPadding(0, 0, 0, dp(6));
+        return t;
+    }
+
+    private TextView uiChip(String s, View.OnClickListener l) {
+        TextView t = uiText(s);
+        t.setGravity(Gravity.CENTER);
+        t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
+        t.setMinHeight(dp(36));
+        t.setPadding(dp(8), dp(4), dp(8), dp(4));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF2B2D22);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), 0xFFC8A040);
+        t.setBackground(bg);
+        t.setClickable(true);
+        if (l != null) t.setOnClickListener(l);
+        return t;
+    }
+
+    /** A horizontal row; each child gets its weight. */
+    private LinearLayout uiRow(View[] views, float[] weights) {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < views.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weights[i]);
+            lp.setMargins(dp(2), dp(3), dp(2), dp(3));
+            row.addView(views[i], lp);
+        }
+        return row;
+    }
+
+    private static String sliderText(String name, int v, float div, String unit) {
+        return div == 1f ? name + ": " + v + unit : String.format(Locale.US, "%s: %.1f%s", name, v / div, unit);
+    }
+
+    private View uiSlider(final String name, final int min, int max, int val, final float div, final String unit,
+                          final SliderCb cb) {
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        final TextView head = uiText(sliderText(name, val, div, unit));
+        SeekBar bar = new SeekBar(getContext());
+        bar.setMax(max - min);
+        bar.setProgress(val - min);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                head.setText(sliderText(name, min + progress, div, unit));
+                if (fromUser) cb.on(min + progress, false);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) { cb.on(min + sb.getProgress(), true); }
+        });
+        box.addView(head);
+        box.addView(bar);
+        box.setPadding(0, dp(2), 0, dp(2));
+        return box;
+    }
+
+    /** Shows a panel; gravity: horizontal placement (START, END or CENTER_HORIZONTAL), always at the top. */
+    private PopupWindow showPanel(LinearLayout col, int gravity, int widthPx) {
+        ScrollView sv = new ScrollView(getContext());
+        sv.addView(col, new ViewGroup.LayoutParams(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT));
+        col.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int height = Math.min(col.getMeasuredHeight(), (int) (0.94f * h));
+        PopupWindow p = new PopupWindow(sv, widthPx, height);
+        p.setFocusable(false);                           // the game keeps the window focus (and its immersive mode)
+        p.setOutsideTouchable(false);
+        try {
+            p.showAtLocation(this, Gravity.TOP | gravity, dp(8), (int) (0.03f * h));
+        } catch (RuntimeException ex) {
+            GameActivity.log("[touch] panel not shown: " + ex.getMessage());
+            return null;
+        }
+        return p;
+    }
+
+    private int panelWidth() { return Math.max(dp(220), Math.min(dp(300), (int) (0.46f * w))); }
+
+    private void dismissProps() {
+        if (propsPopup == null) return;
+        try {
+            propsPopup.dismiss();
+        } catch (RuntimeException ignored) {
+        }
+        propsPopup = null;
+        saveHudConfig();
+    }
+
+    private void dismissGyro() {
+        if (gyroPopup == null) return;
+        try {
+            gyroPopup.dismiss();
+        } catch (RuntimeException ignored) {
+        }
+        gyroPopup = null;
+        saveGyro();
+    }
+
+    private void dismissSwipe() {
+        if (swipePopup == null) return;
+        try {
+            swipePopup.dismiss();
+        } catch (RuntimeException ignored) {
+        }
+        swipePopup = null;
+        saveSwipe();
+    }
+
+    private void dismissPopups() {
+        dismissProps();
+        dismissGyro();
+        dismissSwipe();
+    }
+
+    /** The properties of one control: scale, alpha, shape, static / camera swipe, hold / toggle, keys, copy, delete. */
+    private void showPropsPanel(final Btn b) {
+        dismissProps();
+        if (w <= 0 || h <= 0) return;
+        final BtnCfg cfg = cfgFor(b);
+        LinearLayout col = panelRoot();
+        col.addView(uiTitle(propsTitle(b)));
+        col.addView(uiSlider("SCALE", 50, 200, Math.round(cfg.scale * 100f), 1f, "%", (v, commit) -> {
+            cfg.scale = v / 100f;
+            propsRelayout();
+            if (commit) saveHudConfig();
+        }));
+        col.addView(uiSlider("ALPHA", 10, 100, cfg.alpha, 1f, "%", (v, commit) -> {
+            cfg.alpha = v;
+            invalidate();
+            if (commit) saveHudConfig();
+        }));
+        final TextView shape = uiChip("", null);
+        shape.setText(cfg.shape == SHAPE_RECT ? "SHAPE: RECT" : "SHAPE: CIRCLE");
+        shape.setOnClickListener(x -> {
+            cfg.shape = cfg.shape == SHAPE_RECT ? SHAPE_CIRCLE : SHAPE_RECT;
+            shape.setText(cfg.shape == SHAPE_RECT ? "SHAPE: RECT" : "SHAPE: CIRCLE");
+            propsRelayout();
+            saveHudConfig();
+        });
+        final TextView trigger = uiChip("", null);
+        trigger.setText(cfg.trigger == TRIG_TOGGLE ? "TRIGGER: TOGGLE" : "TRIGGER: HOLD");
+        trigger.setOnClickListener(x -> {
+            cfg.trigger = cfg.trigger == TRIG_TOGGLE ? TRIG_HOLD : TRIG_TOGGLE;
+            if (cfg.trigger == TRIG_HOLD) unlatch(b);
+            trigger.setText(cfg.trigger == TRIG_TOGGLE ? "TRIGGER: TOGGLE" : "TRIGGER: HOLD");
+            propsRelayout();
+            saveHudConfig();
+        });
+        col.addView(uiRow(new View[] {shape, trigger}, new float[] {1f, 1f}));
+        final TextView swipe = uiChip("", null);
+        swipe.setText(effectiveSwipe(b, cfg) ? "MODE: CAMERA SWIPE" : "MODE: STATIC");
+        swipe.setOnClickListener(x -> {
+            cfg.swipeMode = effectiveSwipe(b, cfg) ? SW_STATIC : SW_SWIPE;
+            swipe.setText(effectiveSwipe(b, cfg) ? "MODE: CAMERA SWIPE" : "MODE: STATIC");
+            saveHudConfig();
+        });
+        col.addView(uiRow(new View[] {swipe}, new float[] {1f}));
+        col.addView(keyRow("KEY", cfg.key1, code -> {
+            cfg.key1 = code;
+            propsRelayout();
+            saveHudConfig();
+        }));
+        col.addView(keyRow("+ KEY", cfg.key2, code -> {
+            cfg.key2 = code;
+            saveHudConfig();
+        }));
+        TextView dup = uiChip("DUPLICATE", x -> duplicateButton(b));
+        TextView del = uiChip(b.uid != null ? "DELETE" : cfg.hidden ? "SHOW" : "HIDE", x -> deleteButton(b));
+        col.addView(uiRow(new View[] {dup, del}, new float[] {1f, 1f}));
+        TextView reset = uiChip("RESET", x -> {
+            cfg.scale = 1f;
+            cfg.alpha = 100;
+            cfg.shape = SHAPE_CIRCLE;
+            cfg.swipeMode = SW_AUTO;
+            cfg.trigger = TRIG_HOLD;
+            cfg.key1 = 0;
+            cfg.key2 = 0;
+            cfg.hidden = false;
+            unlatch(b);
+            saveHudConfig();
+            propsRelayout();
+            showPropsPanel(b);
+        });
+        TextView close = uiChip("CLOSE", x -> {
+            dismissProps();
+            propsSel = null;
+            invalidate();
+        });
+        col.addView(uiRow(new View[] {reset, close}, new float[] {1f, 1f}));
+        propsPopup = showPanel(col, b.x > 0.5f * w ? Gravity.START : Gravity.END, panelWidth());
+        invalidate();
+    }
+
+    private interface KeyCb { void on(int code); }
+
+    /** [<] KEY: W [>]: the arrows walk through the key list; AUTO (first key) / NONE (second key) sits at both ends. */
+    private View keyRow(final String name, final int start, final KeyCb cb) {
+        final int[] cur = {start};
+        final String none = name.startsWith("+") ? "NONE" : "AUTO";
+        final TextView label = uiChip(name + ": " + (start == 0 ? none : bindName(start)), null);
+        TextView prev = uiChip("<", x -> {
+            cur[0] = cycleBind(cur[0], -1);
+            label.setText(name + ": " + (cur[0] == 0 ? none : bindName(cur[0])));
+            cb.on(cur[0]);
+        });
+        TextView next = uiChip(">", x -> {
+            cur[0] = cycleBind(cur[0], 1);
+            label.setText(name + ": " + (cur[0] == 0 ? none : bindName(cur[0])));
+            cb.on(cur[0]);
+        });
+        return uiRow(new View[] {prev, label, next}, new float[] {1f, 3f, 1f});
+    }
+
+    private void toggleGyroPanel() {
+        if (gyroPopup != null) dismissGyro();
+        else showGyroPanel();
+    }
+
+    /** The quick gyroscope settings: usable during a match, saved at once. */
+    private void showGyroPanel() {
+        dismissGyro();
+        if (w <= 0 || h <= 0) return;
+        LinearLayout col = panelRoot();
+        col.addView(uiTitle("GYRO"));
+        if (gyroSensor == null) {
+            col.addView(uiText("NO GYROSCOPE ON THIS DEVICE"));
+        } else {
+            final TextView on = uiChip("", null);
+            on.setText(gyroEnabled ? "GYRO: ON" : "GYRO: OFF");
+            on.setOnClickListener(x -> {
+                setGyroEnabled(!gyroEnabled);
+                on.setText(gyroEnabled ? "GYRO: ON" : "GYRO: OFF");
+                invalidate();
+            });
+            final TextView modeChip = uiChip("", null);
+            modeChip.setText("ACTIVE: " + GYRO_MODE_NAMES[gyroMode]);
+            modeChip.setOnClickListener(x -> {
+                setGyroMode((gyroMode + 1) % 3);
+                modeChip.setText("ACTIVE: " + GYRO_MODE_NAMES[gyroMode]);
+            });
+            col.addView(uiRow(new View[] {on, modeChip}, new float[] {1f, 1f}));
+            final TextView inv = uiChip("", null);
+            inv.setText(gyroInvertY ? "INVERT Y: ON" : "INVERT Y: OFF");
+            inv.setOnClickListener(x -> {
+                setGyroInvertY(!gyroInvertY);
+                inv.setText(gyroInvertY ? "INVERT Y: ON" : "INVERT Y: OFF");
+            });
+            col.addView(uiRow(new View[] {inv}, new float[] {1f}));
+            col.addView(uiSlider("SENSITIVITY X", 1, 50, Math.round(gyroSensitivityX * 10f), 10f, "", (v, commit) -> {
+                gyroSensitivityX = v / 10f;
+                if (commit) saveGyro();
+            }));
+            col.addView(uiSlider("SENSITIVITY Y", 1, 50, Math.round(gyroSensitivityY * 10f), 10f, "", (v, commit) -> {
+                gyroSensitivityY = v / 10f;
+                if (commit) saveGyro();
+            }));
+        }
+        col.addView(uiRow(new View[] {uiChip("SWIPE SENSITIVITY >", x -> {
+            dismissGyro();
+            showSwipePanel();
+        })}, new float[] {1f}));
+        col.addView(uiRow(new View[] {uiChip("CLOSE", x -> dismissGyro())}, new float[] {1f}));
+        gyroPopup = showPanel(col, Gravity.CENTER_HORIZONTAL, panelWidth());
+    }
+
+    // ================================================================================================
+    // The left stick's settings (EDIT HUD+: tap the stick)
+    // ================================================================================================
+
+    private void saveStick() {
+        prefs.edit().putBoolean("stick.fixed", stickFixed).putFloat("stick.radius", stickRadius)
+                .putFloat("stick.knob", stickKnob).putInt("stick.alpha", stickAlphaPct)
+                .putInt("stick.dead", stickDeadPct).putInt("stick.sprint", stickSprintPct)
+                .putBoolean("stick.circle", stickCircleOnly).putFloat("stick.hx", stickHomeX)
+                .putFloat("stick.hy", stickHomeY).putBoolean("stick.autosprint", stickAutoSprint)
+                .putBoolean("stick.autolock", stickAutoLock).apply();
+    }
+
+    private boolean stickHit(float x, float y) {
+        float dx = x - stickHomeX * w, dy = y - stickHomeY * h, r = 1.15f * stickR();
+        return dx * dx + dy * dy <= r * r;
+    }
+
+    private void showStickPanel() {
+        dismissProps();
+        if (w <= 0 || h <= 0) return;
+        LinearLayout col = panelRoot();
+        col.addView(uiTitle("LEFT STICK"));
+        final TextView mode = uiChip("", null);
+        mode.setText(stickFixed ? "MODE: FIXED" : "MODE: FLOATING");
+        mode.setOnClickListener(x -> {
+            stickFixed = !stickFixed;
+            mode.setText(stickFixed ? "MODE: FIXED" : "MODE: FLOATING");
+            saveStick();
+            invalidate();
+        });
+        final TextView zone = uiChip("", null);
+        zone.setText(stickCircleOnly ? "ZONE: RING ONLY" : "ZONE: LEFT AREA");
+        zone.setOnClickListener(x -> {
+            stickCircleOnly = !stickCircleOnly;
+            zone.setText(stickCircleOnly ? "ZONE: RING ONLY" : "ZONE: LEFT AREA");
+            saveStick();
+        });
+        col.addView(uiRow(new View[] {mode, zone}, new float[] {1f, 1f}));
+        final TextView autoRun = uiChip("", null);
+        autoRun.setText(stickAutoSprint ? "AUTO SPRINT: ON" : "AUTO SPRINT: OFF");
+        autoRun.setOnClickListener(x -> {
+            stickAutoSprint = !stickAutoSprint;
+            autoRun.setText(stickAutoSprint ? "AUTO SPRINT: ON" : "AUTO SPRINT: OFF");
+            saveStick();
+        });
+        final TextView autoLock = uiChip("", null);
+        autoLock.setText(stickAutoLock ? "FWD LOCK: ON" : "FWD LOCK: OFF");
+        autoLock.setOnClickListener(x -> {
+            stickAutoLock = !stickAutoLock;
+            autoLock.setText(stickAutoLock ? "FWD LOCK: ON" : "FWD LOCK: OFF");
+            saveStick();
+        });
+        col.addView(uiRow(new View[] {autoRun, autoLock}, new float[] {1f, 1f}));
+        col.addView(uiSlider("RING RADIUS", 50, 160, Math.round(stickRadius * 100f), 1f, "%", (v, commit) -> {
+            stickRadius = v / 100f;
+            invalidate();
+            if (commit) saveStick();
+        }));
+        col.addView(uiSlider("CAP SIZE", 50, 150, Math.round(stickKnob * 100f), 1f, "%", (v, commit) -> {
+            stickKnob = v / 100f;
+            invalidate();
+            if (commit) saveStick();
+        }));
+        col.addView(uiSlider("ALPHA", 10, 100, stickAlphaPct, 1f, "%", (v, commit) -> {
+            stickAlphaPct = v;
+            invalidate();
+            if (commit) saveStick();
+        }));
+        col.addView(uiSlider("DEADZONE", 0, 50, stickDeadPct, 1f, "%", (v, commit) -> {
+            stickDeadPct = v;
+            if (commit) saveStick();
+        }));
+        col.addView(uiSlider("SPRINT THRESHOLD (AUTO)", 70, 100, stickSprintPct, 1f, "%", (v, commit) -> {
+            stickSprintPct = v;
+            if (commit) saveStick();
+        }));
+        col.addView(uiText("Sprint: Shift on foot, afterburner in a jet. Drag the ring to move it."));
+        TextView reset = uiChip("RESET", x -> {
+            stickFixed = false;
+            stickRadius = 1f;
+            stickKnob = 1f;
+            stickAlphaPct = 100;
+            stickDeadPct = 22;
+            stickSprintPct = 95;
+            stickCircleOnly = false;
+            stickAutoSprint = false;
+            stickAutoLock = false;
+            stickHomeX = 0.17f;
+            stickHomeY = 0.70f;
+            saveStick();
+            showStickPanel();
+            invalidate();
+        });
+        TextView close = uiChip("CLOSE", x -> {
+            dismissProps();
+            propsElem = -1;
+            invalidate();
+        });
+        col.addView(uiRow(new View[] {reset, close}, new float[] {1f, 1f}));
+        propsPopup = showPanel(col, stickHomeX > 0.25f ? Gravity.END : Gravity.START, panelWidth());
+        invalidate();
+    }
+
+    // ================================================================================================
+    // Touch look / aim sensitivity per situation
+    // ================================================================================================
+
+    private void saveSwipe() {
+        SharedPreferences.Editor ed = prefs.edit();
+        for (int i = 0; i < SWIPE_SLOTS; i++) {
+            ed.putFloat("swipe.x." + i, swipeSensX[i]);
+            ed.putFloat("swipe.y." + i, swipeSensY[i]);
+        }
+        ed.apply();
+    }
+
+    /** The gain of the touch look / aim / flight of the situation the player is in now (1.0 outside the list). */
+    private float swipeSens(boolean vertical) {
+        if (sit < 0 || sit >= SWIPE_SLOTS) return 1f;
+        return vertical ? swipeSensY[sit] : swipeSensX[sit];
+    }
+
+    private int swipeCatIndex(int situation) {
+        for (int i = 0; i < SWIPE_SITS.length; i++) if (SWIPE_SITS[i] == situation) return i;
+        return -1;
+    }
+
+    private void toggleSwipePanel() {
+        if (swipePopup != null) dismissSwipe();
+        else showSwipePanel();
+    }
+
+    /** SWIPE SENSITIVITY: X and Y of the touch look for one situation; it follows the player's own (foot, tank,
+     *  car, boat, jet, helicopter, gunner...) or is walked through by hand to set them all beforehand. */
+    private void showSwipePanel() {
+        if (swipePopup != null) {
+            try {
+                swipePopup.dismiss();
+            } catch (RuntimeException ignored) {
+            }
+            swipePopup = null;
+        }
+        if (w <= 0 || h <= 0) return;
+        int idx = swipeCatIndex(sit);
+        if (swipeAuto) {
+            if (idx >= 0) swipeCat = idx;
+        } else {
+            idx = swipeCat;
+        }
+        if (idx < 0) idx = 0;
+        swipeCat = idx;
+        final int situation = SWIPE_SITS[idx];
+        LinearLayout col = panelRoot();
+        col.addView(uiTitle("SWIPE SENSITIVITY"));
+        final TextView name = uiChip(SWIPE_NAMES[idx] + (situation == sit ? " (NOW)" : ""), null);
+        TextView prev = uiChip("<", x -> {
+            swipeAuto = false;
+            swipeCat = (swipeCat + SWIPE_SITS.length - 1) % SWIPE_SITS.length;
+            showSwipePanel();
+        });
+        TextView next = uiChip(">", x -> {
+            swipeAuto = false;
+            swipeCat = (swipeCat + 1) % SWIPE_SITS.length;
+            showSwipePanel();
+        });
+        col.addView(uiRow(new View[] {prev, name, next}, new float[] {1f, 3f, 1f}));
+        final TextView auto = uiChip(swipeAuto ? "AUTO: FOLLOWS MY VEHICLE" : "AUTO: OFF (MANUAL)", null);
+        auto.setOnClickListener(x -> {
+            swipeAuto = !swipeAuto;
+            showSwipePanel();
+        });
+        col.addView(uiRow(new View[] {auto}, new float[] {1f}));
+        col.addView(uiSlider("SWIPE X", 1, 40, Math.round(swipeSensX[situation] * 10f), 10f, "x", (v, commit) -> {
+            swipeSensX[situation] = v / 10f;
+            if (commit) saveSwipe();
+        }));
+        col.addView(uiSlider("SWIPE Y", 1, 40, Math.round(swipeSensY[situation] * 10f), 10f, "x", (v, commit) -> {
+            swipeSensY[situation] = v / 10f;
+            if (commit) saveSwipe();
+        }));
+        col.addView(uiText("Multiplies the launcher's look / aim / flight speed for this situation."));
+        TextView reset = uiChip("RESET", x -> {
+            swipeSensX[situation] = 1f;
+            swipeSensY[situation] = 1f;
+            saveSwipe();
+            showSwipePanel();
+        });
+        TextView close = uiChip("CLOSE", x -> dismissSwipe());
+        col.addView(uiRow(new View[] {reset, close}, new float[] {1f, 1f}));
+        swipePopup = showPanel(col, Gravity.CENTER_HORIZONTAL, panelWidth());
+    }
+
+    // ================================================================================================
+    // The 8-way D-pad and the right look stick
+    // ================================================================================================
+
+    private float dpadR() { return DPAD_R * h * dpadRadius; }
+
+    private float rlsR() { return RLS_R * h * rlsRadius; }
+
+    private int elemAlpha(int a, int pct) { return alphaAt(a, settings.opacity * pct / 100); }
+
+    private boolean dpadHit(float x, float y) {
+        float dx = x - dpadHomeX * w, dy = y - dpadHomeY * h, r = 1.15f * dpadR();
+        return dx * dx + dy * dy <= r * r;
+    }
+
+    private boolean rlsHit(float x, float y) {
+        float dx = x - rlsHomeX * w, dy = y - rlsHomeY * h, r = 1.15f * rlsR();
+        return dx * dx + dy * dy <= r * r;
+    }
+
+    /** A touch in the left area: the stick, the D-pad or both. The D-pad ring may lie on the stick's; with
+     *  "shared" one finger then drives both (the pad's keys and the stick's), otherwise only the D-pad. */
+    private boolean leftPadDown(Track t, float x, float y) {
+        boolean stickOk = stickMode() != SM_NONE && stickZoneOk(x, y);
+        boolean pad = dpadOn && dpadHit(x, y);
+        if (pad && !(dpadShared && stickOk)) {
+            dpadDown(t, true);
+            return true;
+        }
+        if (stickOk) {
+            stickDown(t);
+            if (pad) dpadDown(t, false);
+            return true;
+        }
+        return false;
+    }
+
+    private void dpadDown(Track t, boolean alone) {
+        if (dpadTrack != null && dpadTrack != t) {       // the newest finger drives the pad
+            Track o = dpadTrack;
+            o.dpad = false;
+            if (o.kind == T_DPAD) o.kind = T_IGNORE;
+        }
+        dpadTrack = t;
+        t.dpad = true;
+        t.dsec = -1;
+        t.dax = dpadFloat ? t.x : dpadHomeX * w;
+        t.day = dpadFloat ? t.y : dpadHomeY * h;
+        if (alone) {
+            t.kind = T_DPAD;
+            t.drag = D_NONE;
+        }
+        dpadUpdate(t);
+    }
+
+    /** The finger is gone or the pad was taken over: its keys go up. */
+    private void dpadEnd(Track t) {
+        t.dpad = false;
+        if (t == dpadTrack) {
+            dpadTrack = null;
+            setDpadKeys(0, true);
+        }
+    }
+
+    private void dpadUpdate(Track t) {
+        if (t != dpadTrack) return;
+        int mask = 0;
+        if (!drawerOpen) {
+            float r = dpadR();
+            float nx = (t.x - t.dax) / r, ny = (t.day - t.y) / r;      // up is positive
+            float mag = (float) Math.sqrt(nx * nx + ny * ny);
+            float dz = dpadDeadPct / 100f;
+            if (mag >= (t.dsec >= 0 ? Math.max(0f, dz - 0.04f) : dz) && mag > 0f) {
+                float ang = (float) Math.toDegrees(Math.atan2(nx, ny));   // 0 up, 90 right, -90 left
+                t.dsec = dpadSector(ang, t.dsec);
+                mask = SECTOR_KEYS[t.dsec];
+            } else {
+                t.dsec = -1;
+            }
+        } else {
+            t.dsec = -1;
+        }
+        setDpadKeys(mask, true);
+    }
+
+    /** Eight sectors: the four diagonals are dpadDiagDeg wide (the neighbours' keys overlap there), the cardinals
+     *  take the rest; 6 degrees of hysteresis against the sector held. */
+    private int dpadSector(float ang, int prev) {
+        float half = dpadDiagDeg / 2f;
+        float q = ((ang % 90f) + 90f) % 90f;
+        float toAxis = Math.min(q, 90f - q);
+        int target;
+        if (toAxis <= 45f - half) {
+            target = ((Math.round(ang / 90f) % 4 + 4) % 4) * 2;
+        } else {
+            target = ((((int) Math.floor(ang / 90f)) % 4 + 4) % 4) * 2 + 1;
+        }
+        if (prev >= 0 && prev != target) {
+            float halfWidth = (prev & 1) == 0 ? 45f - half : half;
+            if (Math.abs(angleDiff(ang, prev * 45f)) <= halfWidth + 6f) target = prev;
+        }
+        return target;
+    }
+
+    private void setDpadKeys(int mask, boolean keepPress) {
+        padKey(KW, (mask & K_W) != 0, keepPress);
+        padKey(KA, (mask & K_A) != 0, keepPress);
+        padKey(KS, (mask & K_S) != 0, keepPress);
+        padKey(KD, (mask & K_D) != 0, keepPress);
+        dpadMask = mask;
+    }
+
+    private void padKey(int code, boolean on, boolean keepPress) {
+        if (on) hold(code, OWN_DPAD, 0);
+        else if (keepPress) release(code, OWN_DPAD);
+        else drop(code, OWN_DPAD);
+    }
+
+    private void rlsDown(Track t) {
+        if (rlsTrack != null && rlsTrack != t) {
+            rlsTrack.kind = T_IGNORE;
+            rlsTrack.drag = D_NONE;
+        }
+        rlsTrack = t;
+        t.kind = T_RLOOK;
+        t.drag = D_RLOOK;
+    }
+
+    /** The D-pad and the right look stick when nothing is pressed or while a finger is on them. */
+    private void drawPadElements(Canvas c) {
+        if (drawerOpen || roseOverlay) return;
+        if (dpadOn) {
+            float cx = dpadHomeX * w, cy = dpadHomeY * h, r = dpadR();
+            fill.setColor(Color.argb(elemAlpha(40, dpadAlphaPct), 20, 20, 20));
+            c.drawCircle(cx, cy, r, fill);
+            ring.setColor(Color.argb(elemAlpha(150, dpadAlphaPct), 120, 230, 140));
+            c.drawCircle(cx, cy, r, ring);
+            for (int k = 0; k < 8; k++) {
+                double a = Math.toRadians(k * 45);
+                float px = cx + (float) Math.sin(a) * r * 0.72f, py = cy - (float) Math.cos(a) * r * 0.72f;
+                boolean lit = dpadTrack != null && SECTOR_KEYS[k] == dpadMask && dpadMask != 0;
+                fill.setColor(Color.argb(elemAlpha(lit ? 230 : 70, dpadAlphaPct), 120, 230, 140));
+                c.drawCircle(px, py, r * (lit ? 0.11f : 0.06f), fill);
+            }
+            if (dpadTrack != null) {
+                Track t = dpadTrack;
+                float dx = t.x - t.dax, dy = t.y - t.day, d = (float) Math.sqrt(dx * dx + dy * dy);
+                if (d > r) {
+                    dx = dx * r / d;
+                    dy = dy * r / d;
+                }
+                fill.setColor(Color.argb(elemAlpha(120, dpadAlphaPct), 120, 230, 140));
+                c.drawCircle(t.dax + dx, t.day + dy, r * 0.35f, fill);
+            }
+        }
+        if (rlsOn) {
+            float cx = rlsHomeX * w, cy = rlsHomeY * h, r = rlsR();
+            fill.setColor(Color.argb(elemAlpha(40, rlsAlphaPct), 20, 20, 20));
+            c.drawCircle(cx, cy, r, fill);
+            ring.setColor(Color.argb(elemAlpha(160, rlsAlphaPct), 255, 170, 70));
+            c.drawCircle(cx, cy, r, ring);
+            float dx = 0, dy = 0;
+            if (rlsTrack != null) {                      // the cap follows the finger; lifted, it is in the centre
+                dx = rlsTrack.x - cx;
+                dy = rlsTrack.y - cy;
+                float d = (float) Math.sqrt(dx * dx + dy * dy);
+                if (d > r) {
+                    dx = dx * r / d;
+                    dy = dy * r / d;
+                }
+            }
+            fill.setColor(Color.argb(elemAlpha(rlsTrack != null ? 150 : 90, rlsAlphaPct), 255, 170, 70));
+            c.drawCircle(cx + dx, cy + dy, r * 0.38f, fill);
+            drawSmall(c, "LOOK", cx, cy - r - 0.03f * h, r, 120);
+        }
+    }
+
+    // ---- elements in EDIT HUD+
+
+    private boolean elemOn(int e) { return e == E_LSTICK || (e == E_DPAD ? dpadOn : rlsOn); }
+
+    private float elemX(int e) { return e == E_DPAD ? dpadHomeX : e == E_RLS ? rlsHomeX : stickHomeX; }
+
+    private float elemY(int e) { return e == E_DPAD ? dpadHomeY : e == E_RLS ? rlsHomeY : stickHomeY; }
+
+    private float elemR(int e) { return e == E_DPAD ? dpadR() : e == E_RLS ? rlsR() : stickR(); }
+
+    private void setElemPos(int e, float fx, float fy) {
+        if (e == E_RLS) {
+            rlsHomeX = Math.max(0.55f, Math.min(0.95f, fx));
+            rlsHomeY = Math.max(0.25f, Math.min(0.95f, fy));
+        } else if (e == E_DPAD) {
+            dpadHomeX = Math.max(0.05f, Math.min(0.45f, fx));
+            dpadHomeY = Math.max(0.40f, Math.min(0.95f, fy));
+        } else {
+            stickHomeX = Math.max(0.05f, Math.min(0.45f, fx));
+            stickHomeY = Math.max(0.40f, Math.min(0.95f, fy));
+        }
+    }
+
+    /** The elements under a point, the top layer first (the look stick, the D-pad, the left stick). */
+    private int[] elemHits(float x, float y) {
+        int[] order = {E_RLS, E_DPAD, E_LSTICK};
+        int[] out = new int[3];
+        int n = 0;
+        for (int e : order) {
+            if (!elemOn(e)) continue;
+            float dx = x - elemX(e) * w, dy = y - elemY(e) * h, r = 1.15f * elemR(e);
+            if (dx * dx + dy * dy <= r * r) out[n++] = e;
+        }
+        return Arrays.copyOf(out, n);
+    }
+
+    private void saveElements() {
+        prefs.edit().putBoolean("dpad.on", dpadOn).putBoolean("dpad.shared", dpadShared)
+                .putBoolean("dpad.float", dpadFloat).putFloat("dpad.hx", dpadHomeX).putFloat("dpad.hy", dpadHomeY)
+                .putFloat("dpad.radius", dpadRadius).putInt("dpad.alpha", dpadAlphaPct)
+                .putInt("dpad.dead", dpadDeadPct).putInt("dpad.diag", dpadDiagDeg)
+                .putBoolean("rls.on", rlsOn).putFloat("rls.hx", rlsHomeX).putFloat("rls.hy", rlsHomeY)
+                .putFloat("rls.radius", rlsRadius).putInt("rls.alpha", rlsAlphaPct).putInt("rls.dead", rlsDeadPct)
+                .putFloat("rls.sx", rlsSensX).putFloat("rls.sy", rlsSensY).apply();
+    }
+
+    private void showElemPanel(int e) {
+        propsElem = e;
+        if (e == E_DPAD) showDpadPanel();
+        else if (e == E_RLS) showRlsPanel();
+        else showStickPanel();
+    }
+
+    private void showDpadPanel() {
+        dismissProps();
+        if (w <= 0 || h <= 0) return;
+        LinearLayout col = panelRoot();
+        col.addView(uiTitle("D-PAD (8-WAY)"));
+        final TextView on = uiChip("", null);
+        on.setText(dpadOn ? "D-PAD: ON" : "D-PAD: OFF");
+        on.setOnClickListener(x -> {
+            dpadOn = !dpadOn;
+            if (!dpadOn && dpadTrack != null) dpadEnd(dpadTrack);
+            on.setText(dpadOn ? "D-PAD: ON" : "D-PAD: OFF");
+            saveElements();
+            invalidate();
+        });
+        final TextView share = uiChip("", null);
+        share.setText(dpadShared ? "OVER STICK: BOTH" : "OVER STICK: PAD ONLY");
+        share.setOnClickListener(x -> {
+            dpadShared = !dpadShared;
+            share.setText(dpadShared ? "OVER STICK: BOTH" : "OVER STICK: PAD ONLY");
+            saveElements();
+        });
+        col.addView(uiRow(new View[] {on, share}, new float[] {1f, 1f}));
+        final TextView center = uiChip("", null);
+        center.setText(dpadFloat ? "CENTER: WHERE I TOUCH" : "CENTER: FIXED");
+        center.setOnClickListener(x -> {
+            dpadFloat = !dpadFloat;
+            center.setText(dpadFloat ? "CENTER: WHERE I TOUCH" : "CENTER: FIXED");
+            saveElements();
+        });
+        col.addView(uiRow(new View[] {center}, new float[] {1f}));
+        col.addView(uiSlider("RADIUS", 50, 160, Math.round(dpadRadius * 100f), 1f, "%", (v, commit) -> {
+            dpadRadius = v / 100f;
+            invalidate();
+            if (commit) saveElements();
+        }));
+        col.addView(uiSlider("ALPHA", 10, 100, dpadAlphaPct, 1f, "%", (v, commit) -> {
+            dpadAlphaPct = v;
+            invalidate();
+            if (commit) saveElements();
+        }));
+        col.addView(uiSlider("DEADZONE", 5, 60, dpadDeadPct, 1f, "%", (v, commit) -> {
+            dpadDeadPct = v;
+            if (commit) saveElements();
+        }));
+        col.addView(uiSlider("DIAGONAL WIDTH", 20, 70, dpadDiagDeg, 1f, "\u00B0", (v, commit) -> {
+            dpadDiagDeg = v;
+            if (commit) saveElements();
+        }));
+        col.addView(uiText("Drag the ring onto the left stick to use both. Tap the spot again to switch layers."));
+        TextView reset = uiChip("RESET", x -> {
+            dpadShared = true;
+            dpadFloat = false;
+            dpadRadius = 1f;
+            dpadAlphaPct = 100;
+            dpadDeadPct = 25;
+            dpadDiagDeg = 45;
+            dpadHomeX = 0.17f;
+            dpadHomeY = 0.70f;
+            saveElements();
+            showDpadPanel();
+            invalidate();
+        });
+        TextView close = uiChip("CLOSE", x -> {
+            dismissProps();
+            propsElem = -1;
+            invalidate();
+        });
+        col.addView(uiRow(new View[] {reset, close}, new float[] {1f, 1f}));
+        propsPopup = showPanel(col, dpadHomeX > 0.25f ? Gravity.END : Gravity.START, panelWidth());
+        invalidate();
+    }
+
+    private void showRlsPanel() {
+        dismissProps();
+        if (w <= 0 || h <= 0) return;
+        LinearLayout col = panelRoot();
+        col.addView(uiTitle("RIGHT LOOK STICK"));
+        final TextView on = uiChip("", null);
+        on.setText(rlsOn ? "LOOK STICK: ON" : "LOOK STICK: OFF");
+        on.setOnClickListener(x -> {
+            rlsOn = !rlsOn;
+            if (!rlsOn && rlsTrack != null) rlsTrack = null;
+            on.setText(rlsOn ? "LOOK STICK: ON" : "LOOK STICK: OFF");
+            saveElements();
+            invalidate();
+        });
+        col.addView(uiRow(new View[] {on}, new float[] {1f}));
+        col.addView(uiSlider("SENSITIVITY X", 10, 150, Math.round(rlsSensX * 10f), 10f, "x", (v, commit) -> {
+            rlsSensX = v / 10f;
+            if (commit) saveElements();
+        }));
+        col.addView(uiSlider("SENSITIVITY Y", 10, 150, Math.round(rlsSensY * 10f), 10f, "x", (v, commit) -> {
+            rlsSensY = v / 10f;
+            if (commit) saveElements();
+        }));
+        col.addView(uiSlider("RADIUS", 50, 160, Math.round(rlsRadius * 100f), 1f, "%", (v, commit) -> {
+            rlsRadius = v / 100f;
+            invalidate();
+            if (commit) saveElements();
+        }));
+        col.addView(uiSlider("ALPHA", 10, 100, rlsAlphaPct, 1f, "%", (v, commit) -> {
+            rlsAlphaPct = v;
+            invalidate();
+            if (commit) saveElements();
+        }));
+        col.addView(uiSlider("DEADZONE", 0, 40, rlsDeadPct, 1f, "%", (v, commit) -> {
+            rlsDeadPct = v;
+            if (commit) saveElements();
+        }));
+        col.addView(uiText("Hold it pushed and the view keeps turning: gently near the centre, fast at the rim."));
+        TextView reset = uiChip("RESET", x -> {
+            rlsSensX = 4f;
+            rlsSensY = 4f;
+            rlsRadius = 1f;
+            rlsAlphaPct = 100;
+            rlsDeadPct = 8;
+            rlsHomeX = 0.83f;
+            rlsHomeY = 0.62f;
+            saveElements();
+            showRlsPanel();
+            invalidate();
+        });
+        TextView close = uiChip("CLOSE", x -> {
+            dismissProps();
+            propsElem = -1;
+            invalidate();
+        });
+        col.addView(uiRow(new View[] {reset, close}, new float[] {1f, 1f}));
+        propsPopup = showPanel(col, rlsHomeX > 0.5f ? Gravity.START : Gravity.END, panelWidth());
+        invalidate();
+    }
+
+    /** ADD: the list of elements. Each can be switched on or off and opened for its settings. */
+    private void showElementsPanel() {
+        dismissProps();
+        if (w <= 0 || h <= 0) return;
+        LinearLayout col = panelRoot();
+        col.addView(uiTitle("ELEMENTS"));
+        col.addView(uiRow(new View[] {uiChip("LEFT STICK  >", x -> showElemPanel(E_LSTICK))}, new float[] {1f}));
+        TextView dpadOnChip = uiChip(dpadOn ? "ON" : "OFF", x -> {
+            dpadOn = !dpadOn;
+            if (!dpadOn && dpadTrack != null) dpadEnd(dpadTrack);
+            saveElements();
+            showElementsPanel();
+            invalidate();
+        });
+        col.addView(uiRow(new View[] {uiChip("D-PAD  >", x -> {
+            if (!dpadOn) {
+                dpadOn = true;
+                saveElements();
+            }
+            showElemPanel(E_DPAD);
+        }), dpadOnChip}, new float[] {3f, 1f}));
+        TextView rlsOnChip = uiChip(rlsOn ? "ON" : "OFF", x -> {
+            rlsOn = !rlsOn;
+            if (!rlsOn) rlsTrack = null;
+            saveElements();
+            showElementsPanel();
+            invalidate();
+        });
+        col.addView(uiRow(new View[] {uiChip("LOOK STICK  >", x -> {
+            if (!rlsOn) {
+                rlsOn = true;
+                saveElements();
+            }
+            showElemPanel(E_RLS);
+        }), rlsOnChip}, new float[] {3f, 1f}));
+        col.addView(uiRow(new View[] {uiChip("+ LEFT SHIFT BUTTON", x -> addShiftButton())}, new float[] {1f}));
+        col.addView(uiText("Rings may lie on each other: tap the same spot again to reach the next layer, drag the selected one to move it."));
+        col.addView(uiRow(new View[] {uiChip("CLOSE", x -> {
+            dismissProps();
+            propsElem = -1;
+            invalidate();
+        })}, new float[] {1f}));
+        propsPopup = showPanel(col, Gravity.CENTER_HORIZONTAL, panelWidth());
+        invalidate();
+    }
+
+    /** A Left Shift button of its own: a Hold button (or a Toggle one, in its settings), placed and sized in EDIT HUD+. */
+    private void addShiftButton() {
+        UserCopy u = new UserCopy();
+        u.uid = "u" + nextUid++;
+        u.src = SHIFT_SRC;
+        u.x = 0.30f;
+        u.y = 0.52f;
+        userCopies.add(u);
+        cfgs.put(u.uid, new BtnCfg());
+        saveHudConfig();
+        dismissProps();
+        rebuildButtons(u.uid);
+        if (propsSel != null) showPropsPanel(propsSel);
+        padNote("LEFT SHIFT ADDED: DRAG IT, SET HOLD OR TOGGLE");
     }
 }
