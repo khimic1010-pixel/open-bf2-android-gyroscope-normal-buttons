@@ -1,5 +1,5 @@
 
-The `fpspad.java` file has been modified and the build rebuilt. Gyroscope controls have been added, along with the option to set any button to be either static or floating. Sensitivity can be configured independently for each type or category of vehicle. All of these settings can be adjusted during gameplay via the "Edit HUD" and "Layout HUD" options; an additional editor—integrated by Claude—is also available and can be accessed directly from the "Edit HUD" menu under "Gyroscope."
+The `fpspad.java` file has been modified and the build rebuilt. Gyroscope controls have been added, along with the option to set any button to be either static or floating. Sensitivity can be configured independently for each type or category of vehicle. All of these settings can be adjusted during gameplay via the "Edit HUD" and "Layout HUD" options; an additional editor—integrated by Claude—is also available and can be accessed directly from the "Edit HUD" menu under "Gyroscope." realises now :https://github.com/khimic1010-pixel/open-bf2-android-gyroscope-normal-buttons/releases
 
 # OpenBF2 for Android
 
