@@ -112,13 +112,22 @@ jobs:
                                    out / "mojo-src", out / "mojo-patches.json"])
               for extra_patch in args.mojo_patch:
                   p = extra_patch.resolve()
-                  cmd = ["patch", "-p1", "--batch", "--fuzz=0", "-i", str(p)]
-                  probe = subprocess.run(cmd + ["--forward", "--dry-run"], cwd=out / "mojo-src",
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                  if probe.returncode == 0:
-                      run("mojo-extra-" + p.stem, cmd + ["--forward"], cwd=out / "mojo-src")
-                  else:
-                      run("mojo-extra-check-" + p.stem, cmd + ["--reverse", "--dry-run"], cwd=out / "mojo-src")
+                  applied = False
+                  for p_level in ("-p0", "-p1"):
+                      cmd = ["patch", p_level, "--batch", "--fuzz=0", "-i", str(p)]
+                      probe = subprocess.run(cmd + ["--forward", "--dry-run"], cwd=out / "mojo-src",
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      if probe.returncode == 0:
+                          run("mojo-extra-" + p.stem, cmd + ["--forward"], cwd=out / "mojo-src")
+                          applied = True
+                          break
+                      rev = subprocess.run(cmd + ["--reverse", "--dry-run"], cwd=out / "mojo-src",
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      if rev.returncode == 0:
+                          applied = True
+                          break
+                  if not applied:
+                      run("mojo-extra-fail-" + p.stem, ["patch", "-p0", "--batch", "--fuzz=0", "-i", str(p), "--forward"], cwd=out / "mojo-src")
               build = out / "vkd3d"
               build.mkdir(exist_ok=True)
               env = dict(os.environ, CFLAGS=flags)
@@ -154,4 +163,3 @@ jobs:
           name: OpenBF2-custom-apk
           path: out/android/OpenBF2.apk
           if-no-files-found: error
-          
