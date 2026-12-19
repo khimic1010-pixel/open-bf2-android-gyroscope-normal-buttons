@@ -19,9 +19,12 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Extract native .so libraries from working APK
+      - name: Fetch SDL3 Java glue & extract .so libraries
         run: |
-          mkdir -p out/android/jniLibs/arm64-v8a tmp_apk
+          chmod +x tools/*.sh
+          ./tools/fetch_deps.sh
+          mkdir -p out/android/src out/android/jniLibs/arm64-v8a tmp_apk
+          tar -xzf deps/SDL3-3.4.20.tar.gz -C out/android/src
           curl -L "https://github.com/khimic1010-pixel/open-bf2-android-gyroscope-normal-buttons/releases/download/v1.0/OpenBF2-full-zmamobile.apk" -o tmp_apk/base.apk
           unzip -q tmp_apk/base.apk "lib/arm64-v8a/*" -d tmp_apk
           cp tmp_apk/lib/arm64-v8a/*.so out/android/jniLibs/arm64-v8a/
