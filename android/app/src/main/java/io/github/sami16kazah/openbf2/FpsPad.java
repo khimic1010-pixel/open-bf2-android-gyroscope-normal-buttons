@@ -180,7 +180,7 @@ public class FpsPad extends View {
     /** Right look stick: degrees per second at full deflection and 1.0x (counts follow GYRO_COUNTS_PER_DEG). */
     private static final float RLS_DEG_PER_S = 60f;
     /** UserCopy.src of a standalone Left Shift button (a copy has the id of the control it follows). */
-    private static final String SHIFT_SRC = "@shift";
+    private static final String SHIFT_SRC = "@shift", MAP_SRC = "@map";
     private static final String[] GYRO_MODE_NAMES = {"ALWAYS", "AIM", "FIRE"};
     /** Mouse counts per degree of phone rotation at sensitivity 1.0 (tune here if the whole range feels off). */
     private static final float GYRO_COUNTS_PER_DEG = 10f;
@@ -291,6 +291,8 @@ public class FpsPad extends View {
         int fingers;              // while a finger is on it, it is neither removed nor relabelled
         long seen;                // the last time its condition held
         BtnCfg cfg;               // the player's settings (null: all defaults)
+        String userSrc, userLabel; // a standalone key button: its kind, and its caption
+        int userAct, userKey;      // ... and what it does (A_TAP / A_HOLD) and the key it sends
         String uid;               // a duplicate's name (its id is null)
         long latchOwner;          // TOGGLE: the owner bit that holds its keys while it is latched (0: not latched)
         int[] latchKeys;
@@ -318,7 +320,6 @@ public class FpsPad extends View {
         boolean stale;            // the situation changed under it: its lift does nothing more
         boolean done;             // its hold action happened (exit, fan, seat chips, prone)
         boolean passed;           // a tap-on-lift control that became the zone's own touch
-        boolean mini;             // it started on BF2's minimap
         boolean zoomedAtDown;     // AIM: the weapon was zoomed when it went down
         boolean fireCut;          // FIRE let go of LMB for a reload and presses again after it
         float bufX, bufY;         // rose steering that waits for the rose to open
@@ -540,6 +541,7 @@ public class FpsPad extends View {
         sensorManager = (SensorManager) c.getSystemService(Context.SENSOR_SERVICE);
         gyroSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) : null;
         loadHudConfig();
+        ensureMapButton();
         settings = TouchSettings.load(c);
         density = c.getResources().getDisplayMetrics().density;
         scale = settings.size / 100f;
@@ -923,10 +925,20 @@ public class FpsPad extends View {
         }
         List<Btn> keyBtns = new ArrayList<>();
         for (UserCopy u : userCopies) {                    // the player's own duplicates (EDIT HUD+)
-            if (SHIFT_SRC.equals(u.src)) {                 // a standalone Left Shift button
+            if (SHIFT_SRC.equals(u.src) || MAP_SRC.equals(u.src)) {   // a standalone key button (Left Shift, MAP)
                 Btn k = new Btn(null, G_PLAY, u.x, u.y, false);
                 k.uid = u.uid;
                 k.on = true;
+                k.userSrc = u.src;
+                if (MAP_SRC.equals(u.src)) {
+                    k.userAct = A_TAP;                     // press and release: the key M, the big map
+                    k.userKey = KM;
+                    k.userLabel = "MAP";
+                } else {
+                    k.userAct = A_HOLD;                    // Hold or Toggle comes from its settings
+                    k.userKey = SHIFT;
+                    k.userLabel = "SHIFT";
+                }
                 keyBtns.add(k);
                 continue;
             }
@@ -1538,7 +1550,7 @@ public class FpsPad extends View {
         if (!settings.hints || (tipText != null && now < tipUntil)) return;
         tipText = null;
         if (roseOverlay || drawerOpen) return;
-        if (sit == FOOT && tip(TIP_MAP, "Tap the minimap for the big map")) return;
+        if (sit == FOOT && tip(TIP_MAP, "The MAP button opens the big map (drag it in EDIT HUD)")) return;
         if (visible(bSpot, A_ROSE)
                 && tip(TIP_SPOT, "SPOT: tap to spot, hold and slide to pick from the commo rose")) return;
         // the levels' hiding, not act or off: tips() runs before layout(), which sets those, so they would be a
@@ -1687,7 +1699,7 @@ public class FpsPad extends View {
             else gone(hTalk);
         } else {
             playLayout();
-            for (Btn k : userKeys) put(k, A_HOLD, SHIFT, "SHIFT", 0.058f);    // Hold or Toggle comes from its settings
+            for (Btn k : userKeys) put(k, k.userAct, k.userKey, k.userLabel, k.userAct == A_TAP ? 0.05f : 0.058f);
         }
     }
 
@@ -2090,10 +2102,6 @@ public class FpsPad extends View {
             case T_POINT:
                 hudPointUp(t);
                 break;
-            case T_ZONE:
-                // a still, quick touch on BF2's minimap also opens the big map
-                if (t.mini && t.travel < TAP_MOVE * h && now - t.t0 <= 300) tap(KM, 0);
-                break;
             default:
                 break;
         }
@@ -2154,7 +2162,6 @@ public class FpsPad extends View {
         }
         if (sit == SKYDIVE) {
             zone(t, D_LOOK);                             // the whole screen looks; the dive follows the view
-            t.mini = onMinimap(x, y);
             return;
         }
         if (left) {
@@ -2165,7 +2172,6 @@ public class FpsPad extends View {
             return;
         }
         zone(t, rightDrag());
-        t.mini = onMinimap(x, y);
     }
 
     private void zone(Track t, int drag) {
@@ -2176,8 +2182,6 @@ public class FpsPad extends View {
         t.lx = t.x;
         t.ly = t.y;
     }
-
-    private boolean onMinimap(float x, float y) { return x >= 0.80f * w && y <= 0.38f * h; }
 
     /** ENTER, PICKUP, YES and NO moved 0.025 H: the touch becomes the zone's own touch from its down point
      *  and never sends the key. */
@@ -4312,6 +4316,21 @@ public class FpsPad extends View {
         }
     }
 
+    /** The MAP button (key M) is a control of its own; it is added once, at the top left of the minimap. After that
+     *  it is the player's: moved, resized, made see-through or deleted in EDIT HUD+. */
+    private void ensureMapButton() {
+        if (prefs.getBoolean("hud.mapInit", false)) return;
+        UserCopy u = new UserCopy();
+        u.uid = "u" + nextUid++;
+        u.src = MAP_SRC;
+        u.x = 0.66f;
+        u.y = 0.085f;
+        userCopies.add(u);
+        cfgs.put(u.uid, new BtnCfg());
+        saveHudConfig();
+        prefs.edit().putBoolean("hud.mapInit", true).apply();
+    }
+
     private void saveHudConfig() {
         try {
             JSONObject root = new JSONObject();
@@ -4887,7 +4906,7 @@ public class FpsPad extends View {
 
     private void duplicateButton(Btn b) {
         Btn root = b.src != null ? b.src : b;
-        String srcId = root.id != null ? root.id : (b.src == null && b.uid != null ? SHIFT_SRC : null);
+        String srcId = root.id != null ? root.id : (b.src == null ? b.userSrc : null);
         if (srcId == null) {
             padNote("THIS CONTROL CAN'T BE DUPLICATED");
             return;
