@@ -168,6 +168,10 @@ public class FpsPad extends View {
     static final int GYRO_ALWAYS = 0, GYRO_AIM = 1, GYRO_FIRE = 2;
     /** Left stick: the engage threshold (in stick radii) the dead zone slider is mapped onto, so 22 % changes nothing. */
     private static final float STICK_DZ0 = 0.22f;
+    /** The smallest push (of the radius) the instant stick and the D-pad take: below it is finger jitter. */
+    private static final float STICK_EDGE_MIN = 0.06f;
+    /** Ceilings of the sensitivity sliders (all are smooth, logarithmic sliders from 0.1x). */
+    private static final float GYRO_SENS_MAX = 25f, SWIPE_SENS_MAX = 20f, RLS_SENS_MAX = 60f;
     /** The situations of the touch design (the same list EDIT HUD works with) and the names the SWIPE panel shows. */
     private static final int[] SWIPE_SITS = {FOOT, SKYDIVE, CANOPY, LADDER, DEAD, TANK, CAR, GUNNER, PASSENGER, JET,
             HELI, BOAT};
@@ -292,6 +296,8 @@ public class FpsPad extends View {
         long seen;                // the last time its condition held
         BtnCfg cfg;               // the player's settings (null: all defaults)
         String userSrc, userLabel; // a standalone key button: its kind, and its caption
+        float userFr = 0.05f;      // ... its size (a fraction of the height)
+        boolean userVeh;           // ... shown only while the player sits in a vehicle
         int userAct, userKey;      // ... and what it does (A_TAP / A_HOLD) and the key it sends
         String uid;               // a duplicate's name (its id is null)
         long latchOwner;          // TOGGLE: the owner bit that holds its keys while it is latched (0: not latched)
@@ -486,7 +492,9 @@ public class FpsPad extends View {
     boolean stickFixed;                                // false: floating, the base appears where the thumb lands
     float stickRadius = 1f, stickKnob = 1f;            // factors on the ring and on the cap
     int stickAlphaPct = 100;                           // percent of the launcher's opacity
-    int stickDeadPct = 22;                             // dead zone, percent of the radius
+    int stickDeadPct = 0;                              // dead zone, percent of the radius (0: any push counts)
+    boolean stickInstant = true;                       // past the edge the output is full at once (digital, like keys)
+    private boolean stickLive;                         // the instant stick is pushed past its edge
     int stickSprintPct = 95;                           // deflection that holds Shift (foot) / afterburner (jet)
     boolean stickCircleOnly;                           // true: only a touch inside the ring takes the stick
     float stickHomeX = 0.17f, stickHomeY = 0.70f;      // the ring's own place (fixed) / where it is shown (floating)
@@ -496,7 +504,7 @@ public class FpsPad extends View {
     // the 8-way D-pad: an analog-style pad that holds W/A/S/D (two at the diagonals), alone or on the left stick
     boolean dpadOn, dpadShared = true, dpadFloat;
     float dpadHomeX = 0.17f, dpadHomeY = 0.70f, dpadRadius = 1f;
-    int dpadAlphaPct = 100, dpadDeadPct = 25, dpadDiagDeg = 45;
+    int dpadAlphaPct = 100, dpadDeadPct = 0, dpadDiagDeg = 45;
     private Track dpadTrack;
     private int dpadMask;
 
@@ -542,6 +550,7 @@ public class FpsPad extends View {
         gyroSensor = sensorManager != null ? sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) : null;
         loadHudConfig();
         ensureMapButton();
+        ensureFKeys();
         settings = TouchSettings.load(c);
         density = c.getResources().getDisplayMetrics().density;
         scale = settings.size / 100f;
@@ -925,7 +934,7 @@ public class FpsPad extends View {
         }
         List<Btn> keyBtns = new ArrayList<>();
         for (UserCopy u : userCopies) {                    // the player's own duplicates (EDIT HUD+)
-            if (SHIFT_SRC.equals(u.src) || MAP_SRC.equals(u.src)) {   // a standalone key button (Left Shift, MAP)
+            if (SHIFT_SRC.equals(u.src) || MAP_SRC.equals(u.src) || fKeyIndex(u.src) >= 0) {   // a standalone key button
                 Btn k = new Btn(null, G_PLAY, u.x, u.y, false);
                 k.uid = u.uid;
                 k.on = true;
@@ -934,10 +943,19 @@ public class FpsPad extends View {
                     k.userAct = A_TAP;                     // press and release: the key M, the big map
                     k.userKey = KM;
                     k.userLabel = "MAP";
+                    k.userFr = 0.05f;
+                } else if (fKeyIndex(u.src) >= 0) {
+                    int fi = fKeyIndex(u.src);             // F1-F5: the seat itself, even one a bot holds
+                    k.userAct = A_TAP;
+                    k.userKey = KeyEvent.KEYCODE_F1 + fi;
+                    k.userLabel = "F" + (fi + 1);
+                    k.userFr = 0.036f;
+                    k.userVeh = true;
                 } else {
                     k.userAct = A_HOLD;                    // Hold or Toggle comes from its settings
                     k.userKey = SHIFT;
                     k.userLabel = "SHIFT";
+                    k.userFr = 0.058f;
                 }
                 keyBtns.add(k);
                 continue;
@@ -1699,7 +1717,13 @@ public class FpsPad extends View {
             else gone(hTalk);
         } else {
             playLayout();
-            for (Btn k : userKeys) put(k, k.userAct, k.userKey, k.userLabel, k.userAct == A_TAP ? 0.05f : 0.058f);
+            boolean inVehicle = sit == TANK || sit == CAR || sit == GUNNER || sit == PASSENGER || sit == JET
+                    || sit == HELI || sit == BOAT;
+            for (Btn k : userKeys) {
+                // the F1-F5 seat keys show in a vehicle (always while EDIT HUD+ is open, so they can be set up)
+                if (k.userVeh && !inVehicle && !propsMode) gone(k);
+                else put(k, k.userAct, k.userKey, k.userLabel, k.userFr);
+            }
         }
     }
 
@@ -2939,8 +2963,25 @@ public class FpsPad extends View {
             float nx = (t.x - t.ax) / r, ny = (t.ay - t.y) / r;          // up is positive
             float mag = (float) Math.sqrt(nx * nx + ny * ny);
             float raw = mag;                                             // the sprint threshold is a real deflection
+            float rny = ny;                                              // the real vertical push (the ladder skid)
+            float ang = (float) Math.toDegrees(Math.atan2(nx, ny));      // 0 up, 90 right, -90 left
             float dz = stickDeadPct / 100f;
-            if (dz != STICK_DZ0) {
+            if (stickInstant) {
+                // INSTANT: past a tiny edge (the dead zone, at least 6 % R) the push is full in its direction, as
+                // with the keys: throttle, brake, turn and the helicopter's controls all at their maximum
+                float edge = Math.max(dz, STICK_EDGE_MIN);
+                stickLive = raw > (stickLive ? Math.max(0.02f, edge - 0.03f) : edge);
+                if (stickLive) {
+                    float m = Math.max(Math.abs(nx), Math.abs(ny));
+                    nx /= m;
+                    ny /= m;
+                    mag = 1f;
+                } else {
+                    nx = 0f;
+                    ny = 0f;
+                    mag = 0f;
+                }
+            } else if (dz != STICK_DZ0) {
                 // dead zone: nothing inside it, then [dz, 1] runs onto [engage threshold, 1] of the key maps
                 float m2 = mag < dz ? 0f : STICK_DZ0 + (mag - dz) * (1f - STICK_DZ0) / (1f - dz);
                 if (mag > 0f) {
@@ -2949,7 +2990,6 @@ public class FpsPad extends View {
                 }
                 mag = m2;
             }
-            float ang = (float) Math.toDegrees(Math.atan2(nx, ny));      // 0 up, 90 right, -90 left
             if (raw < sprintResetMag()) sprintBlocked = false;
             switch (sm) {
                 case SM_MOVE: case SM_FREE: case SM_GLIDE:
@@ -2959,7 +2999,7 @@ public class FpsPad extends View {
                 case SM_CLIMB:
                     if (axis(old, K_W, ny, 0.25f, 0.20f)) mask |= K_W;
                     if (axis(old, K_S, -ny, 0.25f, 0.20f)) mask |= K_S;
-                    if ((mask & K_S) != 0 && axis(old, K_SHIFT, -ny, 0.95f, 0.88f)) mask |= K_SHIFT;   // ladder skid
+                    if ((mask & K_S) != 0 && axis(old, K_SHIFT, -rny, 0.95f, 0.88f)) mask |= K_SHIFT;   // ladder skid
                     break;
                 case SM_DRIVE:
                     if (axis(old, K_W, ny, 0.30f, 0.24f)) mask |= K_W;
@@ -2993,6 +3033,7 @@ public class FpsPad extends View {
             if (pedalMode && (sm == SM_DRIVE || sm == SM_JET)) mask &= ~(K_W | K_S | K_SHIFT);   // the pedals own them
         } else {
             sector = -1;
+            stickLive = false;
             heliClimb = 0;
         }
         // pulling back ends CRUISE and THR
@@ -4249,14 +4290,15 @@ public class FpsPad extends View {
     private void loadHudConfig() {
         gyroEnabled = prefs.getBoolean("gyro.enabled", false);
         gyroMode = Math.max(GYRO_ALWAYS, Math.min(GYRO_FIRE, prefs.getInt("gyro.mode", GYRO_ALWAYS)));
-        gyroSensitivityX = Math.max(0.1f, Math.min(5f, prefs.getFloat("gyro.sx", 1f)));
-        gyroSensitivityY = Math.max(0.1f, Math.min(5f, prefs.getFloat("gyro.sy", 1f)));
+        gyroSensitivityX = Math.max(0.1f, Math.min(GYRO_SENS_MAX, prefs.getFloat("gyro.sx", 1f)));
+        gyroSensitivityY = Math.max(0.1f, Math.min(GYRO_SENS_MAX, prefs.getFloat("gyro.sy", 1f)));
         gyroInvertY = prefs.getBoolean("gyro.invy", false);
         stickFixed = prefs.getBoolean("stick.fixed", false);
         stickRadius = Math.max(0.5f, Math.min(1.6f, prefs.getFloat("stick.radius", 1f)));
         stickKnob = Math.max(0.5f, Math.min(1.5f, prefs.getFloat("stick.knob", 1f)));
         stickAlphaPct = Math.max(10, Math.min(100, prefs.getInt("stick.alpha", 100)));
-        stickDeadPct = Math.max(0, Math.min(50, prefs.getInt("stick.dead", 22)));
+        stickDeadPct = Math.max(0, Math.min(50, prefs.getInt("stick.dead", 0)));
+        stickInstant = prefs.getBoolean("stick.instant", true);
         stickSprintPct = Math.max(70, Math.min(100, prefs.getInt("stick.sprint", 95)));
         stickCircleOnly = prefs.getBoolean("stick.circle", false);
         stickHomeX = Math.max(0.05f, Math.min(0.45f, prefs.getFloat("stick.hx", 0.17f)));
@@ -4270,7 +4312,7 @@ public class FpsPad extends View {
         dpadHomeY = Math.max(0.40f, Math.min(0.95f, prefs.getFloat("dpad.hy", 0.70f)));
         dpadRadius = Math.max(0.5f, Math.min(1.6f, prefs.getFloat("dpad.radius", 1f)));
         dpadAlphaPct = Math.max(10, Math.min(100, prefs.getInt("dpad.alpha", 100)));
-        dpadDeadPct = Math.max(5, Math.min(60, prefs.getInt("dpad.dead", 25)));
+        dpadDeadPct = Math.max(0, Math.min(60, prefs.getInt("dpad.dead", 0)));
         dpadDiagDeg = Math.max(20, Math.min(70, prefs.getInt("dpad.diag", 45)));
         rlsOn = prefs.getBoolean("rls.on", false);
         rlsHomeX = Math.max(0.55f, Math.min(0.95f, prefs.getFloat("rls.hx", 0.83f)));
@@ -4278,11 +4320,16 @@ public class FpsPad extends View {
         rlsRadius = Math.max(0.5f, Math.min(1.6f, prefs.getFloat("rls.radius", 1f)));
         rlsAlphaPct = Math.max(10, Math.min(100, prefs.getInt("rls.alpha", 100)));
         rlsDeadPct = Math.max(0, Math.min(40, prefs.getInt("rls.dead", 8)));
-        rlsSensX = Math.max(1f, Math.min(15f, prefs.getFloat("rls.sx", 4f)));
-        rlsSensY = Math.max(1f, Math.min(15f, prefs.getFloat("rls.sy", 4f)));
+        rlsSensX = Math.max(1f, Math.min(RLS_SENS_MAX, prefs.getFloat("rls.sx", 4f)));
+        rlsSensY = Math.max(1f, Math.min(RLS_SENS_MAX, prefs.getFloat("rls.sy", 4f)));
+        if (!prefs.getBoolean("input.v2", false)) {      // the new defaults: no dead zone on the stick and the D-pad
+            stickDeadPct = 0;
+            dpadDeadPct = 0;
+            prefs.edit().putInt("stick.dead", 0).putInt("dpad.dead", 0).putBoolean("input.v2", true).apply();
+        }
         for (int i = 0; i < SWIPE_SLOTS; i++) {
-            swipeSensX[i] = Math.max(0.1f, Math.min(4f, prefs.getFloat("swipe.x." + i, 1f)));
-            swipeSensY[i] = Math.max(0.1f, Math.min(4f, prefs.getFloat("swipe.y." + i, 1f)));
+            swipeSensX[i] = Math.max(0.1f, Math.min(SWIPE_SENS_MAX, prefs.getFloat("swipe.x." + i, 1f)));
+            swipeSensY[i] = Math.max(0.1f, Math.min(SWIPE_SENS_MAX, prefs.getFloat("swipe.y." + i, 1f)));
         }
         String json = prefs.getString(PREF_HUD, null);
         if (json == null) return;
@@ -4329,6 +4376,36 @@ public class FpsPad extends View {
         cfgs.put(u.uid, new BtnCfg());
         saveHudConfig();
         prefs.edit().putBoolean("hud.mapInit", true).apply();
+    }
+
+    private static int fKeyIndex(String src) {
+        if (src == null || src.length() != 3 || !src.startsWith("@f")) return -1;
+        char d = src.charAt(2);
+        return d >= '1' && d <= '5' ? d - '1' : -1;
+    }
+
+    /** The five seat buttons F1-F5 are added once, as a compact row at the top; any of them can be deleted. */
+    private void ensureFKeys() {
+        if (prefs.getBoolean("hud.fInit", false)) return;
+        addMissingFKeys();
+        prefs.edit().putBoolean("hud.fInit", true).apply();
+    }
+
+    private void addMissingFKeys() {
+        for (int i = 0; i < 5; i++) {
+            String src = "@f" + (i + 1);
+            boolean have = false;
+            for (UserCopy c : userCopies) if (src.equals(c.src)) have = true;
+            if (have) continue;
+            UserCopy u = new UserCopy();
+            u.uid = "u" + nextUid++;
+            u.src = src;
+            u.x = 0.45f + 0.04f * i;
+            u.y = 0.085f;
+            userCopies.add(u);
+            cfgs.put(u.uid, new BtnCfg());
+        }
+        saveHudConfig();
     }
 
     private void saveHudConfig() {
@@ -4480,8 +4557,8 @@ public class FpsPad extends View {
     }
 
     void setGyroSensitivity(float x, float y) {
-        gyroSensitivityX = Math.max(0.1f, Math.min(5f, x));
-        gyroSensitivityY = Math.max(0.1f, Math.min(5f, y));
+        gyroSensitivityX = Math.max(0.1f, Math.min(GYRO_SENS_MAX, x));
+        gyroSensitivityY = Math.max(0.1f, Math.min(GYRO_SENS_MAX, y));
         saveGyro();
     }
 
@@ -5031,6 +5108,44 @@ public class FpsPad extends View {
         return row;
     }
 
+    private interface FloatCb { void on(float v, boolean commit); }
+
+    /** A smooth slider on a logarithmic scale from min to max: fine steps at low values, wide ones up to the ceiling. */
+    private View uiSliderLog(final String name, final float min, final float max, float val, final String unit,
+                             final FloatCb cb) {
+        final double span = Math.log(max / min);
+        double clamped = Math.max(min, Math.min(max, val));
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        final TextView head = uiText(String.format(Locale.US, "%s: %.1f%s", name, (float) clamped, unit));
+        SeekBar bar = new SeekBar(getContext());
+        bar.setMax(1000);
+        bar.setProgress((int) Math.round(1000.0 * Math.log(clamped / min) / span));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private float valueAt(int progress) {
+                float v = (float) (min * Math.exp(span * progress / 1000.0));
+                return Math.max(min, Math.min(max, Math.round(v * 10f) / 10f));
+            }
+
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                float v = valueAt(progress);
+                head.setText(String.format(Locale.US, "%s: %.1f%s", name, v, unit));
+                if (fromUser) cb.on(v, false);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) { cb.on(valueAt(sb.getProgress()), true); }
+        });
+        box.addView(head);
+        box.addView(bar);
+        box.setPadding(0, dp(2), 0, dp(2));
+        return box;
+    }
+
     private static String sliderText(String name, int v, float div, String unit) {
         return div == 1f ? name + ": " + v + unit : String.format(Locale.US, "%s: %.1f%s", name, v / div, unit);
     }
@@ -5174,6 +5289,16 @@ public class FpsPad extends View {
         TextView dup = uiChip("DUPLICATE", x -> duplicateButton(b));
         TextView del = uiChip(b.uid != null ? "DELETE" : cfg.hidden ? "SHOW" : "HIDE", x -> deleteButton(b));
         col.addView(uiRow(new View[] {dup, del}, new float[] {1f, 1f}));
+        if (b.uid != null) {                             // a user button can be hidden and shown without deleting it
+            final TextView hide = uiChip(cfg.hidden ? "SHOW" : "HIDE", null);
+            hide.setOnClickListener(x -> {
+                cfg.hidden = !cfg.hidden;
+                hide.setText(cfg.hidden ? "SHOW" : "HIDE");
+                propsRelayout();
+                saveHudConfig();
+            });
+            col.addView(uiRow(new View[] {hide}, new float[] {1f}));
+        }
         TextView reset = uiChip("RESET", x -> {
             cfg.scale = 1f;
             cfg.alpha = 100;
@@ -5253,12 +5378,12 @@ public class FpsPad extends View {
                 inv.setText(gyroInvertY ? "INVERT Y: ON" : "INVERT Y: OFF");
             });
             col.addView(uiRow(new View[] {inv}, new float[] {1f}));
-            col.addView(uiSlider("SENSITIVITY X", 1, 50, Math.round(gyroSensitivityX * 10f), 10f, "", (v, commit) -> {
-                gyroSensitivityX = v / 10f;
+            col.addView(uiSliderLog("SENSITIVITY X", 0.1f, GYRO_SENS_MAX, gyroSensitivityX, "x", (v, commit) -> {
+                gyroSensitivityX = v;
                 if (commit) saveGyro();
             }));
-            col.addView(uiSlider("SENSITIVITY Y", 1, 50, Math.round(gyroSensitivityY * 10f), 10f, "", (v, commit) -> {
-                gyroSensitivityY = v / 10f;
+            col.addView(uiSliderLog("SENSITIVITY Y", 0.1f, GYRO_SENS_MAX, gyroSensitivityY, "x", (v, commit) -> {
+                gyroSensitivityY = v;
                 if (commit) saveGyro();
             }));
         }
@@ -5280,7 +5405,7 @@ public class FpsPad extends View {
                 .putInt("stick.dead", stickDeadPct).putInt("stick.sprint", stickSprintPct)
                 .putBoolean("stick.circle", stickCircleOnly).putFloat("stick.hx", stickHomeX)
                 .putFloat("stick.hy", stickHomeY).putBoolean("stick.autosprint", stickAutoSprint)
-                .putBoolean("stick.autolock", stickAutoLock).apply();
+                .putBoolean("stick.autolock", stickAutoLock).putBoolean("stick.instant", stickInstant).apply();
     }
 
     private boolean stickHit(float x, float y) {
@@ -5324,6 +5449,14 @@ public class FpsPad extends View {
             saveStick();
         });
         col.addView(uiRow(new View[] {autoRun, autoLock}, new float[] {1f, 1f}));
+        final TextView instant = uiChip("", null);
+        instant.setText(stickInstant ? "OUTPUT: INSTANT FULL" : "OUTPUT: ANALOG STEPS");
+        instant.setOnClickListener(x -> {
+            stickInstant = !stickInstant;
+            instant.setText(stickInstant ? "OUTPUT: INSTANT FULL" : "OUTPUT: ANALOG STEPS");
+            saveStick();
+        });
+        col.addView(uiRow(new View[] {instant}, new float[] {1f}));
         col.addView(uiSlider("RING RADIUS", 50, 160, Math.round(stickRadius * 100f), 1f, "%", (v, commit) -> {
             stickRadius = v / 100f;
             invalidate();
@@ -5353,7 +5486,8 @@ public class FpsPad extends View {
             stickRadius = 1f;
             stickKnob = 1f;
             stickAlphaPct = 100;
-            stickDeadPct = 22;
+            stickDeadPct = 0;
+            stickInstant = true;
             stickSprintPct = 95;
             stickCircleOnly = false;
             stickAutoSprint = false;
@@ -5443,12 +5577,12 @@ public class FpsPad extends View {
             showSwipePanel();
         });
         col.addView(uiRow(new View[] {auto}, new float[] {1f}));
-        col.addView(uiSlider("SWIPE X", 1, 40, Math.round(swipeSensX[situation] * 10f), 10f, "x", (v, commit) -> {
-            swipeSensX[situation] = v / 10f;
+        col.addView(uiSliderLog("SWIPE X", 0.1f, SWIPE_SENS_MAX, swipeSensX[situation], "x", (v, commit) -> {
+            swipeSensX[situation] = v;
             if (commit) saveSwipe();
         }));
-        col.addView(uiSlider("SWIPE Y", 1, 40, Math.round(swipeSensY[situation] * 10f), 10f, "x", (v, commit) -> {
-            swipeSensY[situation] = v / 10f;
+        col.addView(uiSliderLog("SWIPE Y", 0.1f, SWIPE_SENS_MAX, swipeSensY[situation], "x", (v, commit) -> {
+            swipeSensY[situation] = v;
             if (commit) saveSwipe();
         }));
         col.addView(uiText("Multiplies the launcher's look / aim / flight speed for this situation."));
@@ -5534,8 +5668,8 @@ public class FpsPad extends View {
             float r = dpadR();
             float nx = (t.x - t.dax) / r, ny = (t.day - t.y) / r;      // up is positive
             float mag = (float) Math.sqrt(nx * nx + ny * ny);
-            float dz = dpadDeadPct / 100f;
-            if (mag >= (t.dsec >= 0 ? Math.max(0f, dz - 0.04f) : dz) && mag > 0f) {
+            float dz = Math.max(dpadDeadPct / 100f, STICK_EDGE_MIN);   // 0 % still ignores a 6 % jitter
+            if (mag >= (t.dsec >= 0 ? Math.max(0.02f, dz - 0.03f) : dz) && mag > 0f) {
                 float ang = (float) Math.toDegrees(Math.atan2(nx, ny));   // 0 up, 90 right, -90 left
                 t.dsec = dpadSector(ang, t.dsec);
                 mask = SECTOR_KEYS[t.dsec];
@@ -5733,7 +5867,7 @@ public class FpsPad extends View {
             invalidate();
             if (commit) saveElements();
         }));
-        col.addView(uiSlider("DEADZONE", 5, 60, dpadDeadPct, 1f, "%", (v, commit) -> {
+        col.addView(uiSlider("DEADZONE", 0, 60, dpadDeadPct, 1f, "%", (v, commit) -> {
             dpadDeadPct = v;
             if (commit) saveElements();
         }));
@@ -5747,7 +5881,7 @@ public class FpsPad extends View {
             dpadFloat = false;
             dpadRadius = 1f;
             dpadAlphaPct = 100;
-            dpadDeadPct = 25;
+            dpadDeadPct = 0;
             dpadDiagDeg = 45;
             dpadHomeX = 0.17f;
             dpadHomeY = 0.70f;
@@ -5780,12 +5914,12 @@ public class FpsPad extends View {
             invalidate();
         });
         col.addView(uiRow(new View[] {on}, new float[] {1f}));
-        col.addView(uiSlider("SENSITIVITY X", 10, 150, Math.round(rlsSensX * 10f), 10f, "x", (v, commit) -> {
-            rlsSensX = v / 10f;
+        col.addView(uiSliderLog("SENSITIVITY X", 1f, RLS_SENS_MAX, rlsSensX, "x", (v, commit) -> {
+            rlsSensX = v;
             if (commit) saveElements();
         }));
-        col.addView(uiSlider("SENSITIVITY Y", 10, 150, Math.round(rlsSensY * 10f), 10f, "x", (v, commit) -> {
-            rlsSensY = v / 10f;
+        col.addView(uiSliderLog("SENSITIVITY Y", 1f, RLS_SENS_MAX, rlsSensY, "x", (v, commit) -> {
+            rlsSensY = v;
             if (commit) saveElements();
         }));
         col.addView(uiSlider("RADIUS", 50, 160, Math.round(rlsRadius * 100f), 1f, "%", (v, commit) -> {
@@ -5861,6 +5995,29 @@ public class FpsPad extends View {
             showElemPanel(E_RLS);
         }), rlsOnChip}, new float[] {3f, 1f}));
         col.addView(uiRow(new View[] {uiChip("+ LEFT SHIFT BUTTON", x -> addShiftButton())}, new float[] {1f}));
+        col.addView(uiRow(new View[] {uiChip("+ F1-F5 SEATS", x -> {
+            addMissingFKeys();
+            dismissProps();
+            rebuildButtons(null);
+            padNote("F1-F5 ROW ADDED (SHOWN IN VEHICLES)");
+        }), uiChip("+ MAP", x -> {
+            for (UserCopy c : userCopies) {
+                if (MAP_SRC.equals(c.src)) {
+                    padNote("THE MAP BUTTON IS ALREADY THERE");
+                    return;
+                }
+            }
+            UserCopy u = new UserCopy();
+            u.uid = "u" + nextUid++;
+            u.src = MAP_SRC;
+            u.x = 0.66f;
+            u.y = 0.085f;
+            userCopies.add(u);
+            cfgs.put(u.uid, new BtnCfg());
+            saveHudConfig();
+            dismissProps();
+            rebuildButtons(null);
+        })}, new float[] {3f, 2f}));
         col.addView(uiText("Rings may lie on each other: tap the same spot again to reach the next layer, drag the selected one to move it."));
         col.addView(uiRow(new View[] {uiChip("CLOSE", x -> {
             dismissProps();
