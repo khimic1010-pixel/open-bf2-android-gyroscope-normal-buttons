@@ -329,6 +329,7 @@ public class FpsPad extends View {
         boolean zoomedAtDown;     // AIM: the weapon was zoomed when it went down
         boolean fireCut;          // FIRE let go of LMB for a reload and presses again after it
         float bufX, bufY;         // rose steering that waits for the rose to open
+        float pendX, pendY;       // a ground vehicle's swipe of this frame (counts), flushed and cut by sticks()
         boolean heldBack;         // it went down while the rose hid the controls: it acts when the rose goes
         boolean slideAims;        // its slide aims: set at the touch-down, kept by rezone
         boolean dpad;             // it also drives the D-pad (alone as T_DPAD, or on the left stick's touch)
@@ -378,6 +379,10 @@ public class FpsPad extends View {
     private float carryDx, carryDy;
     private int carryDrag;
     private float restX, restY;
+    /** Most mouse counts a ground vehicle's swipe may send per frame (at turret 100 %); what is above is dropped, not
+     *  buffered. Ground vehicles and turrets only: tanks, APCs, AA, cars, boats, gunners, emplacements. */
+    float maxVehicleSwipeDelta = TICK_LAND;
+    private static final float VEH_CAP_MIN = 5f, VEH_CAP_MAX = 300f;
     private long lastStick;
     private int hudBtn;
     private boolean hudPressed, hudLifted;
@@ -535,6 +540,7 @@ public class FpsPad extends View {
     private long gyroLastTs, rotationAt;
     private int displayRotation = Surface.ROTATION_90;
     private float gyroRestX, gyroRestY;
+    private float gyroPendX, gyroPendY;                // the gyroscope's counts for a ground vehicle, cut per frame in sticks()
     private final SensorEventListener gyroListener = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent ev) { gyroEvent(ev); }
@@ -2132,8 +2138,8 @@ public class FpsPad extends View {
         dpadEnd(t);                                      // every D-pad key goes up with its finger
         if (t == rlsTrack) rlsTrack = null;
         if (t.act == A_ROSE && !t.stale) roseLift(t);
-        if (t.drag == D_AIM || t.drag == D_FLIGHT) {
-            // a FIRE / RMB press within 250 ms carries this deflection on, so the turret keeps turning
+        if (t.drag == D_FLIGHT) {
+            // a FIRE / RMB press within 250 ms carries this deflection on, so the aircraft keeps turning
             carryAt = now;
             carryDx = t.x - t.ax;
             carryDy = t.y - t.ay;
@@ -2302,7 +2308,7 @@ public class FpsPad extends View {
         if (aims) {
             // pressing and sliding aims with the same thumb
             t.drag = rightDrag();
-            if ((t.drag == D_AIM || t.drag == D_FLIGHT) && t.drag == carryDrag && now - carryAt <= 250) {
+            if (t.drag == D_FLIGHT && t.drag == carryDrag && now - carryAt <= 250) {
                 t.ax = t.x - carryDx;
                 t.ay = t.y - carryDy;
                 carryAt = 0;
@@ -3165,6 +3171,18 @@ public class FpsPad extends View {
     }
 
     // aiming
+    /** Tanks, APCs, AA, cars, boats, gunners and emplacements: where the touch aim drives a turret. */
+    private boolean groundVehicleSit() { return sit == TANK || sit == CAR || sit == GUNNER || sit == BOAT; }
+
+    private void clearPending() {
+        gyroPendX = gyroPendY = 0f;
+        for (int i = 0; i < tracks.size(); i++) {
+            Track t = tracks.valueAt(i);
+            t.pendX = 0f;
+            t.pendY = 0f;
+        }
+    }
+
     private void drag(Track t) {
         switch (t.drag) {
             case D_LOOK:
@@ -3172,12 +3190,27 @@ public class FpsPad extends View {
                 if (!roseOverlay) {
                     float k = LOOK_SPEED * settings.look / 100f * 2.625f / density;
                     if (bit(ww, 2)) k = k * settings.zoomLook / 100f;
-                    look((t.x - t.lx) * k * swipeSens(false), (t.y - t.ly) * k * swipeSens(true));
+                    float ddx = (t.x - t.lx) * k * swipeSens(false), ddy = (t.y - t.ly) * k * swipeSens(true);
+                    if (groundVehicleSit()) {
+                        t.pendX += ddx;                   // a turret: this frame's part goes out cut (sticks())
+                        t.pendY += ddy;
+                    } else if (ddx != 0f || ddy != 0f) {
+                        look(ddx, ddy);
+                    }
                 }
                 break;
             case D_AIM:
+                // a turret follows the finger 1:1 and stops with it: the finger's own movement of this frame, no
+                // stick that keeps turning while it is held, no carry; sticks() cuts it to the engine's limit
+                if (!roseOverlay) {
+                    float k = LOOK_SPEED * 2.625f / density * settings.turret / 100f;
+                    if (bit(ww, 2)) k = k * settings.zoomLook / 100f;
+                    t.pendX += (t.x - t.lx) * k * swipeSens(false);
+                    t.pendY += (t.y - t.ly) * k * swipeSens(true) * settings.turretVertical / 100f;
+                }
+                break;
             case D_CAM:
-                slide(t, 1.4f * AIM_R * h);               // the anchor follows: reversing is instant
+                slide(t, 1.4f * AIM_R * h);               // aviation's free look stays a stick: the anchor follows
                 break;
             case D_FLIGHT:
                 slide(t, 1.5f * FLIGHT_R * h);
@@ -3227,15 +3260,17 @@ public class FpsPad extends View {
             int d = tracks.valueAt(i).drag;
             if (d == D_CAM) cam = true;
             if (d == D_FLIGHT) flightTrack = tracks.valueAt(i);
-            if (d == D_AIM || d == D_CAM || d == D_FLIGHT || d == D_RLOOK) any = true;
+            if (d == D_AIM || d == D_CAM || d == D_FLIGHT || d == D_RLOOK || (d == D_LOOK && groundVehicleSit())) any = true;
         }
         boolean tilt = heliTilt();
         if (tilt) any = true;
         boolean padLook = padDeflected(padRX, padRY);
         if (padLook) any = true;
+        if (gyroPendX != 0f || gyroPendY != 0f) any = true;
         if (!any || (roseOverlay && !padLook)) {
             rateActive = false;
             restX = restY = 0;
+            clearPending();
             return;
         }
         if (!rateActive) {
@@ -3246,11 +3281,12 @@ public class FpsPad extends View {
         float dt = Math.min(0.1f, Math.max(0f, (now - lastStick) / 1000f));
         lastStick = now;
         float vx = 0, vy = 0;
+        float rvx = 0, rvy = 0;                                           // the look stick's rate in a ground vehicle
         for (int i = 0; i < tracks.size() && !roseOverlay; i++) {
             Track t = tracks.valueAt(i);
             float bx = vx, by = vy;                                       // this touch's part gets the situation's gain
-            if (t.drag == D_AIM || t.drag == D_CAM) {
-                float perTick = t.drag == D_AIM ? TICK_LAND : sit == HELI ? TICK_HELI : TICK_JET;
+            if (t.drag == D_CAM) {
+                float perTick = sit == HELI ? TICK_HELI : TICK_JET;
                 float rate = perTick * fps * settings.turret / 100f;      // counts per second at full deflection
                 float dx = t.x - t.ax, dy = t.y - t.ay;
                 float d = (float) Math.sqrt(dx * dx + dy * dy);
@@ -3284,8 +3320,13 @@ public class FpsPad extends View {
                     float g = 0.10f * u + 0.90f * u * u;             // progressive: fine near the centre, fast at the rim
                     float rate = RLS_DEG_PER_S * GYRO_COUNTS_PER_DEG * g;      // counts per second at 1.0x
                     if (bit(ww, 2)) rate = rate * settings.zoomLook / 100f;
-                    vx += nx / len * rate * rlsSensX;
-                    vy += ny / len * rate * rlsSensY;
+                    if (groundVehicleSit()) {            // a turret: counted per frame and cut with the swipe below
+                        rvx += nx / len * rate * rlsSensX;
+                        rvy += ny / len * rate * rlsSensY;
+                    } else {
+                        vx += nx / len * rate * rlsSensX;
+                        vy += ny / len * rate * rlsSensY;
+                    }
                 }
             }
             if (t.drag == D_AIM || t.drag == D_CAM || t.drag == D_FLIGHT) {
@@ -3302,8 +3343,30 @@ public class FpsPad extends View {
             vx += v[0];
             vy += v[1];
         }
-        restX += vx * dt;
-        restY += vy * dt;
+        // a ground vehicle's swipe: what the fingers moved this frame goes out once, cut to the limit; the excess is
+        // dropped, not kept, so the turret never turns on after the finger has stopped
+        float px = rvx * dt + gyroPendX, py = rvy * dt + gyroPendY;      // the look stick and the gyroscope too
+        gyroPendX = gyroPendY = 0f;
+        for (int i = 0; i < tracks.size(); i++) {
+            Track t = tracks.valueAt(i);
+            px += t.pendX;
+            py += t.pendY;
+            t.pendX = 0f;
+            t.pendY = 0f;
+        }
+        if (!roseOverlay && (px != 0f || py != 0f)) {
+            float cap = maxVehicleSwipeDelta * settings.turret / 100f;
+            px = Math.max(-cap, Math.min(cap, px));
+            py = Math.max(-cap, Math.min(cap, py));
+        } else {
+            px = py = 0f;
+        }
+        if (px == 0f && py == 0f && vx == 0f && vy == 0f) {               // nothing moves: no tail either
+            restX = restY = 0f;
+            return;
+        }
+        restX += vx * dt + px;
+        restY += vy * dt + py;
         int sx = (int) restX, sy = (int) restY;                           // whole counts; the rest waits
         restX -= sx;
         restY -= sy;
@@ -4113,7 +4176,7 @@ public class FpsPad extends View {
         for (int i = 0; i < tracks.size(); i++) {
             Track t = tracks.valueAt(i);
             if (roseOverlay && t.drag != D_ROSE) continue;
-            if (t.drag == D_AIM || t.drag == D_CAM) {
+            if (t.drag == D_CAM) {
                 float r = AIM_R * h;
                 fill.setColor(Color.argb(alpha(40), 20, 20, 20));
                 c.drawCircle(t.ax, t.ay, r, fill);
@@ -4327,6 +4390,7 @@ public class FpsPad extends View {
             dpadDeadPct = 0;
             prefs.edit().putInt("stick.dead", 0).putInt("dpad.dead", 0).putBoolean("input.v2", true).apply();
         }
+        maxVehicleSwipeDelta = Math.max(VEH_CAP_MIN, Math.min(VEH_CAP_MAX, prefs.getFloat("swipe.cap", TICK_LAND)));
         for (int i = 0; i < SWIPE_SLOTS; i++) {
             swipeSensX[i] = Math.max(0.1f, Math.min(SWIPE_SENS_MAX, prefs.getFloat("swipe.x." + i, 1f)));
             swipeSensY[i] = Math.max(0.1f, Math.min(SWIPE_SENS_MAX, prefs.getFloat("swipe.y." + i, 1f)));
@@ -4648,6 +4712,7 @@ public class FpsPad extends View {
         if (dt <= 0f || dt > 0.1f) return;                   // the first sample, or a gap (the sensor was off)
         if (!gyroActive()) {
             gyroRestX = gyroRestY = 0f;
+            gyroPendX = gyroPendY = 0f;
             return;
         }
         float vx = ev.values[0], vy = ev.values[1];
@@ -4670,7 +4735,12 @@ public class FpsPad extends View {
         int sx = (int) gyroRestX, sy = (int) gyroRestY;       // whole counts; the rest waits for the next sample
         gyroRestX -= sx;
         gyroRestY -= sy;
-        look(sx, sy);
+        if (groundVehicleSit()) {
+            gyroPendX += sx;                             // a turret: sticks() sends this frame's part, cut to the limit
+            gyroPendY += sy;
+        } else {
+            look(sx, sy);
+        }
     }
 
     // ================================================================================================
@@ -5514,6 +5584,7 @@ public class FpsPad extends View {
 
     private void saveSwipe() {
         SharedPreferences.Editor ed = prefs.edit();
+        ed.putFloat("swipe.cap", maxVehicleSwipeDelta);
         for (int i = 0; i < SWIPE_SLOTS; i++) {
             ed.putFloat("swipe.x." + i, swipeSensX[i]);
             ed.putFloat("swipe.y." + i, swipeSensY[i]);
@@ -5585,7 +5656,11 @@ public class FpsPad extends View {
             swipeSensY[situation] = v;
             if (commit) saveSwipe();
         }));
-        col.addView(uiText("Multiplies the launcher's look / aim / flight speed for this situation."));
+        col.addView(uiSliderLog("VEHICLE LIMIT / FRAME", VEH_CAP_MIN, VEH_CAP_MAX, maxVehicleSwipeDelta, "", (v, commit) -> {
+            maxVehicleSwipeDelta = v;                    // the most a turret swipe sends per frame; the rest is dropped
+            if (commit) saveSwipe();
+        }));
+        col.addView(uiText("Multiplies the launcher's look / aim / flight speed for this situation. The limit cuts a ground vehicle's swipe per frame (tanks, APCs, AA, cars, boats, turrets); raise it if the turret is too slow at high sensitivity."));
         TextView reset = uiChip("RESET", x -> {
             swipeSensX[situation] = 1f;
             swipeSensY[situation] = 1f;
