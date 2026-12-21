@@ -1,5 +1,34 @@
 
-The `fpspad.java` file has been modified and the build rebuilt. Gyroscope controls have been added, along with the option to set any button to be either static or floating. Sensitivity can be configured independently for each type or category of vehicle. All of these settings can be adjusted during gameplay via the "Edit HUD" and "Layout HUD" options; an additional editor—integrated by Claude—is also available and can be accessed directly from the "Edit HUD" menu under "Gyroscope." realises now :https://github.com/khimic1010-pixel/open-bf2-android-gyroscope-normal-buttons/releases
+The `fpspad.java` file has been modified and the build rebuilt. Gyroscope controls have been added, along with the option to set any button to be either static or floating. Sensitivity can be configured independently for each type or category of vehicle. All of these settings can be adjusted during gameplay via the "Edit HUD" and "Layout HUD" options; an additional editor—integrated by Claude—is also available and can be accessed directly from the "Edit HUD" menu under "Gyroscope." 
+
+realises now :https://github.com/khimic1010-pixel/open-bf2-android-gyroscope-normal-buttons/releases
+
+Update (Ground Vehicle & Turret Aiming Fix):
+- Replaced stick-style swipe emulation (`D_AIM`) in ground vehicles and turrets (tanks, APCs/IFVs, AA, jeeps, boats, and stationary guns) with true 1:1 raw mouse delta tracking so turret rotation stops immediately when your finger stops.
+- Removed residual motion tails (`restX`/`restY`) and the 250 ms post-release carry-over on `FIRE`/`RMB` for ground vehicles, eliminating artificial inertia.
+- Added a combined per-frame speed limiter (`VEHICLE LIMIT / FRAME`, adjustable from 5 to 300 in the `SWIPE` sensitivity panel) shared across swipe, gyroscope, and right stick inputs in ground vehicles to prevent engine input buffering and overshoot.
+
+Game Files & 64-Player Online Maps:
+To get the required game cache (2.6 GB) and the 64-player online maps pack (212 MB), copy the link below into your browser's address bar and add the missing letter "k" at the very end:
+https://zmamobile.com/games/battlefield-2-ap
+
+- На Русском:
+На русском:
+Файл fpspad.java был модифицирован, а сборка пересобрана. Добавлено управление гироскопом, а также возможность сделать любую кнопку статичной или плавающей. Чувствительность можно настроить независимо для каждого типа или категории техники. Все эти параметры регулируются прямо во время игры через меню «Edit HUD» и «Layout HUD»; также доступен дополнительный редактор, интегрированный с помощью Claude, который открывается напрямую из меню «Edit HUD» в разделе «Gyroscope».
+
+Обновление (исправление наведения в наземной технике и турелях):
+- Режим свайпа в наземной технике и турелях (танки, БТР/БМП, ЗСУ, джипы, лодки и стационарные орудия) переведен с имитации стика (`D_AIM`) на честную дельту мыши 1:1, благодаря чему башня останавливается мгновенно вместе с пальцем.
+- Убраны остаточные «хвосты» движения (`restX`/`restY`) и 250-миллисекундный перенос отклонения при отпускании пальца на кнопки стрельбы (`FIRE`/`RMB`) в наземной технике, что полностью устраняет искусственную инерцию.
+- Добавлен общий лимит скорости на кадр (`VEHICLE LIMIT / FRAME`, настраивается от 5 до 300 в панели чувствительности `SWIPE`) для свайпа, гироскопа и правого стика в наземной технике, чтобы предотвратить буферизацию ввода движком и «докрутку» прицела после остановки.
+-
+- Релиз АПК:
+- https://github.com/khimic1010-pixel/open-bf2-android-gyroscope-normal-buttons/releases
+
+Игровые файлы (кэш) и онлайн-карты на 64 игрока:
+Чтобы скачать необходимый кэш игры (2.6 ГБ) и пакет онлайн-карт на 64 игрока (212 МБ), скопируйте ссылку ниже в адресную строку браузера и допишите пропущенную английскую букву «k» в самом конце:
+https://zmamobile.com/games/battlefield-2-ap
+
+
 
 # OpenBF2 for Android
 
